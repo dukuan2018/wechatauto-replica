@@ -1,5 +1,8 @@
-﻿import json
+import json
+import os
 import unittest
+import base64
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from unittest.mock import patch
 
 from wechatauto.wechat_auth import (
@@ -24,7 +27,9 @@ class Response:
 
 class WechatAuthTests(unittest.TestCase):
     def test_default_backend_url_uses_production_api_prefix(self):
-        client = WechatAuthClient()
+        with patch.dict(os.environ, {}, clear=True), \
+             patch.object(WechatAuthClient, "_device_config_paths", return_value=[]):
+            client = WechatAuthClient()
         self.assertEqual(client.base_url, "https://discount.yidaw.cn/prod-api")
 
     def test_create_qr_uses_service_account_oauth_url_and_generates_qr(self):
@@ -126,6 +131,111 @@ class WechatAuthTests(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), "Bearer token-1")
         self.assertEqual(info["balance"], 4)
 
+    def test_device_id_is_stable_and_does_not_expose_raw_mac(self):
+        first = WechatAuthClient.device_id()
+        second = WechatAuthClient.device_id()
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 32)
+        self.assertNotIn(":", first)
+
+    def _decode_device_body(self, request, action):
+        envelope = json.loads(request.data.decode("utf-8"))
+        packed = base64.b64decode(envelope["payload"])
+        key = base64.b64decode(base64.b64encode(bytes(range(32))).decode("ascii"))
+        nonce = packed[:12]
+        aad = ("wechat-helper-device:v1:POST:/wechat/helper/device/" + action).encode()
+        plain = AESGCM(key).decrypt(nonce, packed[12:], aad)
+        return json.loads(plain.decode("utf-8"))
+
+    def test_device_status_uses_encrypted_public_device_endpoint(self):
+        client = WechatAuthClient("http://localhost:8080", device_crypto_key=base64.b64encode(bytes(range(32))).decode("ascii"))
+        payload = b'{"code":200,"data":{"activated":true,"expireTime":"2030-01-01 00:00:00"}}'
+        with patch("wechatauto.wechat_auth.urllib.request.urlopen", return_value=Response(payload)) as open_url:
+            status = client.device_status("device-1")
+        request = open_url.call_args.args[0]
+        self.assertEqual(request.full_url, "http://localhost:8080/wechat/helper/device/status")
+        self.assertIsNone(request.get_header("Authorization"))
+        self.assertEqual(self._decode_device_body(request, "status")["data"], {"deviceId": "device-1"})
+        self.assertTrue(status["activated"])
+
+    def test_activate_device_sends_encrypted_code_and_device_id(self):
+        client = WechatAuthClient("http://localhost:8080", device_crypto_key=base64.b64encode(bytes(range(32))).decode("ascii"))
+        payload = b'{"code":200,"data":{"activated":true}}'
+        with patch("wechatauto.wechat_auth.urllib.request.urlopen", return_value=Response(payload)) as open_url:
+            status = client.activate_device("device-1", "abc-123")
+        request = open_url.call_args.args[0]
+        self.assertEqual(request.full_url, "http://localhost:8080/wechat/helper/device/activate")
+        self.assertEqual(self._decode_device_body(request, "activate")["data"], {"deviceId": "device-1", "code": "abc-123"})
+        self.assertTrue(status["activated"])
+
+    def test_device_request_uses_new_nonce_for_each_request(self):
+        client = WechatAuthClient("http://localhost:8080", device_crypto_key=base64.b64encode(bytes(range(32))).decode())
+        with patch.object(client, "_request", return_value={"data": {}}) as request:
+            client.device_status("device-1")
+            client.device_status("device-1")
+        first, second = [call.kwargs["body"]["payload"] for call in request.call_args_list]
+        self.assertNotEqual(first, second)
+        packed = base64.b64decode(first)
+        with self.assertRaises(Exception):
+            AESGCM(bytes(range(32))).decrypt(packed[:12], packed[12:], b"wrong-route")
+
+    def test_invalid_device_key_stops_before_network(self):
+        client = WechatAuthClient(device_crypto_key="")
+        with patch.object(client, "_request") as request:
+            with self.assertRaises(WechatAuthError):
+                client.device_status("device-1")
+        request.assert_not_called()
+
+    def test_expired_device_is_rejected_and_no_legacy_user_request(self):
+        client = WechatAuthClient()
+        with patch.object(client, "device_status", return_value={"activated": False}), patch.object(client, "_request") as request:
+            with self.assertRaises(WechatAuthError):
+                client.helper_user_info("device:device-1")
+        request.assert_not_called()
+
+    def test_valid_device_has_no_fabricated_balance(self):
+        client = WechatAuthClient()
+        with patch.object(client, "device_status", return_value={"activated": True, "expireTime": "2030-01-01 00:00:00"}):
+            info = client.helper_user_info("device:device-1")
+        self.assertNotIn("balance", info)
+
+    def test_group_history_returns_completed_target_wxids(self):
+        client = WechatAuthClient()
+        with patch.object(client, "_device_request", return_value={
+                "targetWxids": ["wxid_sent"]}) as request:
+            result = client.group_completed_targets(
+                "device:device-1", "wxid_executor", ["wxid_sent", "wxid_new", "wxid_new"])
+        self.assertEqual(result, {"wxid_sent"})
+        request.assert_called_once_with("group-history", {
+            "deviceId": "device-1", "wxid": "wxid_executor",
+            "targetWxids": ["wxid_sent", "wxid_new"]})
+
+    def test_group_history_skips_request_for_empty_member_list(self):
+        client = WechatAuthClient()
+        with patch.object(client, "_device_request") as request:
+            self.assertEqual(client.group_completed_targets("device:device-1", "wxid_executor", []), set())
+        request.assert_not_called()
+
+    def test_group_history_batches_large_groups(self):
+        client = WechatAuthClient()
+        targets = ["wxid_%d" % index for index in range(501)]
+        with patch.object(client, "_device_request", return_value={"targetWxids": []}) as request:
+            self.assertEqual(client.group_completed_targets("device:device-1", "executor", targets), set())
+        self.assertEqual([len(call.args[1]["targetWxids"]) for call in request.call_args_list],
+                         [200, 200, 101])
+
+    def test_group_history_rejects_invalid_response_instead_of_sending_again(self):
+        client = WechatAuthClient()
+        with patch.object(client, "_device_request", return_value={}):
+            with self.assertRaises(WechatAuthError):
+                client.group_completed_targets("device:device-1", "executor", ["wxid_one"])
+
+    def test_device_result_records_operation_with_nickname(self):
+        client = WechatAuthClient()
+        with patch.object(client, "_device_request", return_value={}) as request:
+            client.report_phone_result("device:device-1", {"requestId": "r1", "wx_nick": "执行昵称", "sendStatus": 1})
+        request.assert_called_once_with("operation", {"deviceId": "device-1", "requestId": "r1", "wxNick": "执行昵称", "sendStatus": 1})
+
     def test_client_config_uses_authenticated_helper_endpoint(self):
         client = WechatAuthClient("http://localhost:8080")
         payload = b'{"code":200,"data":{"version":"v1.6","customerWechat":"wx-test"}}'
@@ -138,6 +248,19 @@ class WechatAuthTests(unittest.TestCase):
                          "http://localhost:8080/wechat/helper/clientConfig")
         self.assertEqual(request.get_header("Authorization"), "Bearer token-1")
         self.assertEqual(config["version"], "v1.6")
+
+    def test_client_config_can_be_read_without_login(self):
+        client = WechatAuthClient("http://localhost:8080")
+        payload = b'{"code":200,"data":{"customerWechat":"wx-test"}}'
+        with patch("wechatauto.wechat_auth.urllib.request.urlopen",
+                   return_value=Response(payload)) as open_url:
+            config = client.client_config()
+
+        request = open_url.call_args.args[0]
+        self.assertEqual(request.full_url,
+                         "http://localhost:8080/wechat/helper/clientConfig")
+        self.assertIsNone(request.get_header("Authorization"))
+        self.assertEqual(config["customerWechat"], "wx-test")
 
     def test_qr_code_bytes_generates_png_from_text(self):
         client = WechatAuthClient("http://localhost:8080")

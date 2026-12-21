@@ -2,8 +2,11 @@
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_all
 from pathlib import Path
+from runpy import run_path
 
-datas = []
+# 同时支持单文件 EXE 和快速启动目录版，将项目配置放到运行资源根目录。
+_build_config = run_path(str(Path(SPECPATH) / "tools" / "device_build_config.py"))
+datas = _build_config["device_config_data"](SPECPATH)
 binaries = []
 hiddenimports = ['win32timezone', 'qrcode.image.pil']
 datas += collect_data_files('wechatauto')

@@ -43,6 +43,7 @@ from wechatauto.labels import (
     VK_V,
 )
 from wechatauto.logger import wxlog
+from wechatauto.friend_task import format_remark
 
 QT_SHELL_CLS = "Qt51514QWindowIcon"
 PANEL_CLS = "mmui::ChatRoomMemberInfoView"
@@ -64,6 +65,7 @@ SEND_BTN_NAMES = (SEND_BTN_NAME, "确定")
 REQUEST_HINT = "发送添加朋友申请"
 REMARK_EDIT_NAME = "修改备注"
 LABEL_EDIT_NAME = "修改标签"
+LABEL_EDIT_NAMES = (LABEL_EDIT_NAME, "搜索或创建标签")
 RISK_CONTROL_PHRASES = (
     "操作频繁",
     "频繁操作",
@@ -190,6 +192,11 @@ class GroupAddFriendOps(LabelOps):
     # ------------------------------------------------------------------ 导航
     def open_group(self, group: str) -> Dict:
         """打开群聊（已在该群就不动，避免把用户正看的会话切走）。"""
+        group = (group or "").strip()
+        if not group:
+            return _result(False, "no-group：微信群名称为空")
+        if "@chatroom" in group.casefold():
+            return _result(False, "no-group：请传入微信群显示名称，不要传内部群 wxid")
         win = self.main_window()
         if win is None:
             return _result(False, "no-uia：UIA 树不可用（微信未登录/未热激活）")
@@ -487,9 +494,81 @@ class GroupAddFriendOps(LabelOps):
                 continue
         return find_risk_control_text(names)
 
+    def dismiss_blocking_popups(self, frequency_only: bool = False) -> int:
+        """只关闭当前微信进程可识别的提示框，不点击申请确认或其他应用窗口。"""
+        closed = 0
+        for hwnd, ctrl in self._top_windows():
+            try:
+                cls = ctrl.ClassName or ""
+                title = (ctrl.Name or "").strip()
+                if cls == "mmui::MainWindow" or any(
+                        word in cls for word in ("Profile", "VerifyFriend", "FriendRequest", "AddFriend")):
+                    continue
+                names = self._names(ctrl, 120)
+                risk = find_risk_control_text(names)
+                if frequency_only and not risk:
+                    continue
+                # 仅处理提示类弹窗；登录、支付、文件或申请表单不得自动确认。
+                if not risk and title not in ("提示", "温馨提示", "操作提示", "系统提示"):
+                    continue
+                if any(word in text for text in names for word in (
+                        "扫码登录", "付款", "支付密码", "转账", "安全验证", "验证码")):
+                    continue
+                button = self._find(ctrl, ("我知道了", "知道了", "关闭", "取消"),
+                                    cls="Button", contains=False)
+                if button is None and risk:
+                    button = self._find(ctrl, ("确定", "确认"), cls="Button", contains=False)
+                if button is not None:
+                    result = self._click(hwnd, button, raise_it=False)
+                    if not result.get("ok"):
+                        continue
+                else:
+                    ctrl.SendKeys("{Esc}")
+                self._wait_for_layout(0.3)
+                remaining = {handle for handle, _ in self._top_windows()}
+                if hwnd not in remaining:
+                    closed += 1
+                    wxlog.info("已关闭微信提示弹窗：HWND=0x%x class=%s title=%r risk=%r",
+                               hwnd, cls, title, risk)
+            except Exception as exc:
+                wxlog.debug("关闭微信提示弹窗失败：HWND=0x%x error=%r", hwnd, exc)
+        return closed
+
     def _request_edit(self, dlg, name: str):
         """按名称精确定位好友申请窗口中的编辑框。"""
         return self._find(dlg, (name,), cls="Edit", contains=False)
+
+    def _fresh_dialog(self, hwnd: int, fallback=None):
+        """重新取得好友申请窗口控件，避免输入后继续使用已经失效的 Qt 节点。"""
+        try:
+            fresh = self._control(hwnd)
+            if fresh is not None:
+                return fresh
+        except Exception as exc:
+            wxlog.debug("刷新好友申请窗口控件失败：HWND=0x%x error=%r", hwnd, exc)
+        return fallback
+
+    def _request_label_action(self, dlg):
+        """兼容不同微信版本的标签入口控件。"""
+        # 4.1.x：Name='修改标签'，ClassName='mmui::XHBoxView'。
+        action = self._find(dlg, (LABEL_EDIT_NAME,), cls="mmui::XHBoxView",
+                            contains=False)
+        if action is not None:
+            return action
+        # 4.2.1.9：界面文案变为“搜索或创建标签...”，控件类也会变化。
+        return self._find(dlg, LABEL_EDIT_NAMES, contains=True)
+
+    def _wait_request_label_action(self, hwnd: int, dlg, timeout: float = 3.0):
+        """等待备注输入后的控件树重建，并返回新的弹窗根节点和标签入口。"""
+        deadline = time.time() + timeout
+        current = dlg
+        while time.time() < deadline:
+            current = self._fresh_dialog(hwnd, current)
+            action = self._request_label_action(current)
+            if action is not None:
+                return current, action
+            rhythm.nap(0.2)
+        return current, None
 
     @staticmethod
     def _value(ctrl) -> str:
@@ -513,10 +592,13 @@ class GroupAddFriendOps(LabelOps):
 
     def _select_request_label(self, hwnd: int, dlg, label: str) -> Dict:
         """打开标签弹层并选择精确或唯一包含匹配的标签。"""
-        button = self._find(dlg, (LABEL_EDIT_NAME,), cls="mmui::XHBoxView",
-                            contains=False)
+        dlg, button = self._wait_request_label_action(hwnd, dlg)
         if button is None:
-            return _result(False, "no-label-button：找不到好友申请里的标签入口")
+            names = self._names(dlg, 200) if dlg is not None else []
+            wxlog.warning(
+                "好友申请标签入口未找到：HWND=0x%x names=%r", hwnd, names)
+            return _result(False, "no-label-button：找不到好友申请里的标签入口",
+                           controls=names)
         before = {h for h, _ctrl in self._top_windows()}
         clicked = self._click(hwnd, button, raise_it=False)
         if not clicked["ok"]:
@@ -568,7 +650,16 @@ class GroupAddFriendOps(LabelOps):
             result = self._set_request_text(hwnd, edit, message, "好友申请语")
             if not result["ok"]:
                 return result
-        if remark_suffix:
+        remark = ""
+        remark_options = getattr(self, "request_remark_options", None)
+        if remark_options is not None:
+            remark_suffix = None
+        prefix, use_date = remark_options[:2] if remark_options is not None else ("", False)
+        use_phone = bool(remark_options[2]) if remark_options is not None and len(remark_options) > 2 else False
+        keep_nickname = bool(remark_options[3]) if remark_options is not None and len(remark_options) > 3 else False
+        target_phone = getattr(self, "request_remark_phone", "") if use_phone else ""
+        if remark_suffix or prefix or use_date or target_phone or keep_nickname:
+            dlg = self._fresh_dialog(hwnd, dlg)
             edit = self._request_edit(dlg, REMARK_EDIT_NAME)
             if edit is None:
                 return _result(False, "no-remark-edit：找不到“备注”输入框")
@@ -576,16 +667,27 @@ class GroupAddFriendOps(LabelOps):
             if not clicked["ok"]:
                 return clicked
             rhythm.nap(0.15)
-            current = self._value(edit)
-            if not current:
-                try:
-                    current = (edit.GetParentControl().Name or "").strip()
-                except Exception:
-                    current = ""
-            remark = append_remark(current, remark_suffix)
+            if remark_options is not None:
+                # 非好友申请框预填对方昵称；仅按用户选择保留，不猜测其他控件文字。
+                current = self._value(edit).strip() if keep_nickname else ""
+                if keep_nickname and not current:
+                    return _result(False, "no-nickname：申请框未取得昵称，未提交申请")
+                remark = format_remark(
+                    current, prefix, use_date, phone_suffix=use_phone, phone=target_phone,
+                    raw_nickname=keep_nickname)
+            else:
+                current = self._value(edit)
+                if not current:
+                    try:
+                        current = (edit.GetParentControl().Name or "").strip()
+                    except Exception:
+                        current = ""
+                remark = append_remark(current, remark_suffix)
             if not self._type_text(edit, remark):
                 return _result(False, "type-failed：备注没有写入")
-            rhythm.nap(0.25)
+            # 修改备注后 4.2.1.x 会重建下半部分控件树。这里多留一点时间，
+            # 标签步骤还会按 hwnd 重新取得弹窗根节点，避免旧引用瞬间失效。
+            rhythm.nap(0.5)
         selected_label = None
         if label:
             result = self._select_request_label(hwnd, dlg, label)
@@ -593,7 +695,7 @@ class GroupAddFriendOps(LabelOps):
                 return result
             selected_label = result.get("label")
         return _result(True, "ok", remark_suffix=remark_suffix,
-                       label=selected_label)
+                       label=selected_label, request_remark=remark)
 
     def send_request(self, message: Optional[str] = None,
                      card_window: Optional[Tuple[int, object]] = None,
@@ -630,6 +732,7 @@ class GroupAddFriendOps(LabelOps):
         if not configured["ok"]:
             configured["windows"] = seen
             return configured
+        dlg = self._fresh_dialog(hwnd, dlg)
         send = self._find(dlg, SEND_BTN_NAMES, cls="Button", contains=False)
         if send is None:
             return _result(False, "no-send：申请框里找不到提交按钮（确定/发送）",
@@ -672,7 +775,7 @@ class GroupAddFriendOps(LabelOps):
             rhythm.nap(0.2)
         return _result(True, "ok", sent=True, windows=seen,
                        remark_suffix=remark_suffix,
-                       label=configured.get("label"))
+                       label=configured.get("label"), request_remark=configured.get("request_remark", ""))
 
     # ------------------------------------------------------------------ 对外
     def probe(self, group: str, member: str) -> Dict:
@@ -701,7 +804,7 @@ class GroupAddFriendOps(LabelOps):
         return st
 
     def add(self, group: str, member: str, message: Optional[str] = None,
-            dry_run: bool = False) -> Dict:
+            dry_run: bool = False, label: Optional[str] = None) -> Dict:
         """把一个群成员加成好友；``dry_run=True`` 时等同于 :meth:`probe`。"""
         if dry_run:
             return self.probe(group, member)
@@ -733,7 +836,7 @@ class GroupAddFriendOps(LabelOps):
                        "results": names, "selected": c["row_name"],
                        "selected_index": 0, "added": False})
             return st
-        sent = self.send_request(message)
+        sent = self.send_request(message, label=label)
         sent.update({"group": group, "member": member,
                      "results": names, "selected": c["row_name"],
                      "selected_index": 0})

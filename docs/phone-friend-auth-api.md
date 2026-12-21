@@ -3,7 +3,7 @@
 桌面端使用 RuoYi-Lxz 服务号网页 OAuth 接口。RuoYi `AjaxResult` 中通过 `put` 加入的
 字段位于响应顶层，不包在 `data` 对象内；客户端也兼容 `/getInfo` 的顶层 `user` 对象。
 
-服务地址可通过 `WECHAT_AUTO_API_BASE_URL` 覆盖，默认 `https://discount.yidaw.cn/prod-api`。
+服务地址读取项目或 EXE 目录 `device-api.json` 的 `apiBaseUrl`，可通过 `WECHAT_AUTO_API_BASE_URL` 覆盖，未配置时默认 `https://discount.yidaw.cn/prod-api`。
 认证请求使用 `Authorization: Bearer <token>`。
 
 ## 获取授权 URL

@@ -35,3 +35,6 @@ memory/
 
 # runtime scratch
 tmp_sns_mapping/
+
+# 发布设备请求密钥仅保留在本机，由 EXE 打包脚本读取。
+/device-api.json

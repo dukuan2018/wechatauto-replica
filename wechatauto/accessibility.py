@@ -42,8 +42,6 @@ from functools import lru_cache
 from ctypes import wintypes
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
-
 import uiautomation as auto
 
 from wechatauto.logger import wxlog

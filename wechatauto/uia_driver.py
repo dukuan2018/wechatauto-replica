@@ -127,6 +127,15 @@ SNS_LIST_AIDS = ("sns_list",)
 # 所以判不出当前页——只能无条件点一下，见 WeChatUIA.back_to_chat_tab。
 MAIN_TAB_BAR_CLS = "mmui::MainTabBar"
 TAB_ITEM_CLS = "mmui::XTabBarItem"
+FAVORITES_TAB_NAMES = ("收藏", "Favorites")
+# 微信 4.x 的收藏列表在不同小版本里出现过三种行类名。保留宽松的
+# ``XTableCell`` 兜底，但只在收藏页扫描，避免把聊天搜索结果当成收藏。
+FAVORITE_ROW_CLASSES = (
+    "mmui::FavoriteCell",
+    "mmui::FavoriteItem",
+    "mmui::FavoriteContentCell",
+    "mmui::XTableCell",
+)
 CHAT_TAB_NAME = "微信"
 
 
@@ -1365,6 +1374,495 @@ class WeChatUIA:
         if not self.open_chat(who):
             return False
         return self.send_text(text)
+
+    # ------------------------------------------------------------------ 收藏转发
+    @staticmethod
+    def _favorite_toolbar_distance(rect, edit_rect):
+        """匹配聊天输入框下沿、靠左的工具栏收藏入口。"""
+        if rect is None or edit_rect is None:
+            return None
+        try:
+            if not (12 <= rect.width() <= 80 and 12 <= rect.height() <= 80):
+                return None
+            cx, cy = (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2
+            target_x = edit_rect.left + edit_rect.width() * 0.10
+            target_y = edit_rect.bottom + edit_rect.height() * 0.30
+            if (abs(cx - target_x) > edit_rect.width() * 0.14
+                    or abs(cy - target_y) > edit_rect.height() * 0.55):
+                return None
+            return abs(cy - target_y) * 2 + abs(cx - target_x)
+        except Exception:
+            return None
+
+    def _open_chat_favorites_picker(self, who: str) -> bool:
+        """从当前会话输入框工具栏打开「收藏」入口。
+
+        主窗左侧也有一个同名导航项，所以收集同名按钮后按与聊天输入框的
+        屏幕距离挑选工具栏按钮，避免误点左侧导航。
+        """
+        self._last_favorite_open_error = ""
+        if not self.ensure_window():
+            self._last_favorite_open_error = "\u5fae\u4fe1\u4e3b\u7a97\u53e3\u4e0d\u53ef\u7528"
+            return False
+        current = self.current_chat()
+        if current != who and not self.open_chat(who):
+            self._last_favorite_open_error = "\u65e0\u6cd5\u6253\u5f00\u76ee\u6807\u4f1a\u8bdd\uff08\u76ee\u6807=%s\uff0c\u5f53\u524d=%s\uff09" % (who, current or "\u672a\u77e5")
+            return False
+        win = self._win
+        edit = self._chat_input(win)
+        if edit is None:
+            self._last_favorite_open_error = "\u5f53\u524d\u4f1a\u8bdd\u672a\u627e\u5230\u804a\u5929\u8f93\u5165\u6846"
+            return False
+        try:
+            er = edit.BoundingRectangle
+        except Exception:
+            self._last_favorite_open_error = "\u65e0\u6cd5\u8bfb\u53d6\u804a\u5929\u8f93\u5165\u6846\u4f4d\u7f6e"
+            return False
+
+        candidates, named_controls, stack, seen = [], [], [(win, 0)], set()
+        while stack:
+            node, depth = stack.pop()
+            if depth > 35:
+                continue
+            try:
+                key = _control_key(node)
+                if key in seen:
+                    continue
+                seen.add(key)
+                name = (getattr(node, "Name", "") or "").strip()
+                ctype = getattr(node, "ControlTypeName", "") or ""
+                cls = getattr(node, "ClassName", "") or ""
+                aid = (getattr(node, "AutomationId", "") or "").lower()
+                is_favorites = name in FAVORITES_TAB_NAMES or "favorite" in aid
+                if is_favorites:
+                    try:
+                        rect = node.BoundingRectangle
+                        named_controls.append((name or aid or "(unnamed)", cls,
+                                               "%d,%d,%d,%d" % (rect.left, rect.top,
+                                                                  rect.right, rect.bottom)))
+                    except Exception:
+                        named_controls.append((name or aid or "(unnamed)", cls, "\u4f4d\u7f6e\u4e0d\u53ef\u7528"))
+                if is_favorites and (
+                        ctype in ("ButtonControl", "CustomControl")
+                        or "button" in cls.lower() or "tool" in cls.lower()):
+                    rect = node.BoundingRectangle
+                    distance = self._favorite_toolbar_distance(rect, er)
+                    if distance is not None:
+                        candidates.append((distance, node))
+                children = node.GetChildren()
+            except Exception:
+                continue
+            for child in reversed(children or []):
+                stack.append((child, depth + 1))
+        button = None
+        fallback_point = None
+        if candidates:
+            button = min(candidates, key=lambda value: value[0])[1]
+            if not self._click_ctrl(button):
+                self._last_favorite_open_error = "\u5df2\u5b9a\u4f4d\u6536\u85cf\u6309\u94ae\uff0c\u4f46\u70b9\u51fb\u672a\u6210\u529f"
+                return False
+        else:
+            # Some WeChat 4.x builds expose the icon without a semantic name.
+            # Locate the toolbar row below the edit control proportionally to tolerate DPI changes.
+            if er.width() <= 0 or er.height() <= 0:
+                self._last_favorite_open_error = "\u65e0\u6cd5\u8ba1\u7b97\u6536\u85cf\u56fe\u6807\u76f8\u5bf9\u4f4d\u7f6e"
+                return False
+            fallback_point = (int(er.left + er.width() * 0.10),
+                              int(er.bottom + er.height() * 0.30))
+            wxlog.info(
+                "\u672a\u627e\u5230\u5e26\u540d\u79f0\u7684\u5de5\u5177\u680f\u6536\u85cf\u6309\u94ae\uff0c\u6309\u8f93\u5165\u533a\u76f8\u5bf9\u4f4d\u7f6e\u70b9\u51fb\uff08x=%.0f%%, y=%.0f%%\uff09",
+                10, 130)
+            self._click_at(*fallback_point)
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            # 只有出现「发送收藏给...」弹窗才算成功。主界面收藏页的控件
+            # 可能长期留在 UIA 缓存树中，不能据此误判入口已打开。
+            if self._favorite_picker_window() is not None:
+                return True
+            time.sleep(0.2)
+        if button is not None:
+            try:
+                rect = button.BoundingRectangle
+                position = "%d,%d,%d,%d" % (rect.left, rect.top, rect.right, rect.bottom)
+            except Exception:
+                position = "\u4f4d\u7f6e\u4e0d\u53ef\u7528"
+        else:
+            position = "\u8f93\u5165\u533a\u76f8\u5bf9\u70b9\u4f4d=%s" % (fallback_point,)
+        self._last_favorite_open_error = (
+            "\u5df2\u70b9\u51fb\u6536\u85cf\u6309\u94ae\uff08\u4f4d\u7f6e=%s\uff09\uff0c\u4f46\u672a\u51fa\u73b0\u2018\u53d1\u9001\u6536\u85cf\u7ed9\u2019\u7a97\u53e3" % position)
+        wxlog.warning("\u6536\u85cf\u5165\u53e3\u70b9\u51fb\u540e\u672a\u6253\u5f00\u9009\u62e9\u7a97\u53e3\uff1a%s", self._last_favorite_open_error)
+        return False
+
+    @staticmethod
+    def _is_favorites_page(win) -> bool:
+        """用收藏页标题/专属控件确认切页，避免误把聊天列表当收藏转发。"""
+        markers = {"全部收藏", "最近收藏", "我的收藏", "Favorites", "All Favorites"}
+        return _find_by(
+            win,
+            lambda c: ((getattr(c, "Name", "") or "").strip() in markers
+                       or (getattr(c, "ClassName", "") or "").startswith("mmui::Favorite")),
+            max_depth=35,
+        ) is not None
+
+    @staticmethod
+    def _favorite_rows(win) -> List[object]:
+        """收集当前收藏选择区域可见的收藏行，按屏幕顺序返回并去重。"""
+        if win is None:
+            return []
+        rows, seen = [], set()
+        stack = [(win, 0)]
+        while stack:
+            node, depth = stack.pop()
+            if depth > 35:
+                continue
+            try:
+                key = _control_key(node)
+                if key in seen:
+                    continue
+                seen.add(key)
+                cls = getattr(node, "ClassName", "") or ""
+                if cls in FAVORITE_ROW_CLASSES:
+                    rect = node.BoundingRectangle
+                    if rect and rect.width() > 8 and rect.height() > 8:
+                        rows.append(node)
+                children = node.GetChildren()
+            except Exception:
+                continue
+            for child in reversed(children or []):
+                stack.append((child, depth + 1))
+
+        # 同一行有时会同时暴露一个容器和一个子 cell；按矩形合并，
+        # 不按 Name 去重（不同收藏可能没有 Name，且同名收藏是合法的）。
+        rows.sort(key=lambda c: (c.BoundingRectangle.top,
+                                 c.BoundingRectangle.left))
+        result, rects = [], set()
+        for row in rows:
+            try:
+                r = row.BoundingRectangle
+                key = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+            except Exception:
+                continue
+            if key in rects:
+                continue
+            rects.add(key)
+            result.append(row)
+        return result
+
+    def _favorite_picker_window(self):
+        """Return the favorite picker owned by the currently bound WeChat window."""
+        if not _HAS_WIN32:
+            return None
+        found = []
+        bound_pid = getattr(self, "_bound_pid", None)
+        try:
+            target_hwnd = int(self.hwnd or self._win.NativeWindowHandle)
+        except Exception:
+            target_hwnd = None
+
+        def belongs_to_target(hwnd, pid):
+            if bound_pid and int(pid) == int(bound_pid):
+                return True
+            if target_hwnd is None:
+                return False
+            owner = win32gui.GetWindow(hwnd, win32con.GW_OWNER)
+            seen = set()
+            while owner and owner not in seen:
+                if int(owner) == target_hwnd:
+                    return True
+                seen.add(owner)
+                owner = win32gui.GetWindow(owner, win32con.GW_OWNER)
+            return False
+
+        def has_picker_heading(root):
+            stack, seen = [(root, 0)], set()
+            while stack:
+                node, depth = stack.pop()
+                if depth > 18:
+                    continue
+                try:
+                    key = _control_key(node)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    name = (getattr(node, "Name", "") or "").strip()
+                    if name.startswith("发送收藏给") or name.startswith("Send favorites to"):
+                        return True
+                    children = node.GetChildren()
+                except Exception:
+                    continue
+                for child in reversed(children or []):
+                    stack.append((child, depth + 1))
+            return False
+
+        def visit(hwnd, _):
+            try:
+                if not win32gui.IsWindowVisible(hwnd):
+                    return True
+                _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if not belongs_to_target(hwnd, pid):
+                    return True
+                title = win32gui.GetWindowText(hwnd) or ""
+                title_match = (title.startswith("发送收藏给")
+                               or title.startswith("Send favorites to"))
+                root = auto.ControlFromHandle(hwnd)
+                if title_match or has_picker_heading(root):
+                    found.append((hwnd, root))
+            except Exception:
+                pass
+            return True
+
+        try:
+            win32gui.EnumWindows(visit, None)
+        except Exception:
+            return None
+        return found[0] if found else None
+
+    @staticmethod
+    def _favorite_picker_rows(picker) -> List[object]:
+        """Find whole favorite cards, preferring their large clickable area."""
+        if picker is None:
+            return []
+        try:
+            bounds = picker.BoundingRectangle
+        except Exception:
+            return []
+
+        candidates = []
+        for row in WeChatUIA._favorite_rows(picker):
+            try:
+                rect = row.BoundingRectangle
+                width, height = rect.width(), rect.height()
+                if (width < bounds.width() * 0.40 or height < 36 or height > 260
+                        or rect.left < bounds.left + bounds.width() * 0.06
+                        or rect.right > bounds.right - bounds.width() * 0.03
+                        or rect.top < bounds.top + 38
+                        or rect.bottom > bounds.bottom - 68):
+                    continue
+                candidates.append(row)
+            except Exception:
+                continue
+
+        # The same card may be exposed as nested FavoriteCell/XTableCell nodes.
+        # Collapse overlapping vertical bounds to one, choosing the widest card
+        # so the click lands in the content area rather than a tiny checkbox.
+        candidates.sort(key=lambda row: (
+            row.BoundingRectangle.top,
+            -row.BoundingRectangle.width(),
+            -row.BoundingRectangle.height(),
+        ))
+        rows = []
+        for candidate in candidates:
+            rect = candidate.BoundingRectangle
+            overlap_index = None
+            for index, existing in enumerate(rows):
+                other = existing.BoundingRectangle
+                overlap = max(0, min(rect.bottom, other.bottom) - max(rect.top, other.top))
+                if overlap >= min(rect.height(), other.height()) * 0.5:
+                    overlap_index = index
+                    break
+            if overlap_index is None:
+                rows.append(candidate)
+            else:
+                other = rows[overlap_index].BoundingRectangle
+                if (rect.width() * rect.height()) > (other.width() * other.height()):
+                    rows[overlap_index] = candidate
+        rows.sort(key=lambda row: (row.BoundingRectangle.top,
+                                   row.BoundingRectangle.left))
+        return rows
+
+    @staticmethod
+    def _favorite_picker_choices(picker) -> List[object]:
+        """Find clickable favorite rows, with small selectors as a fallback."""
+        if picker is None:
+            return []
+        rows = WeChatUIA._favorite_picker_rows(picker)
+        if rows:
+            return rows
+        try:
+            bounds = picker.BoundingRectangle
+        except Exception:
+            return []
+        gutter_left = bounds.left + bounds.width() * 0.20
+        gutter_right = bounds.left + bounds.width() * 0.34
+        controls, gutter_samples, stack, seen = [], [], [(picker, 0)], set()
+        while stack:
+            node, depth = stack.pop()
+            if depth > 35:
+                continue
+            try:
+                key = _control_key(node)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rect = node.BoundingRectangle
+                width, height = rect.width(), rect.height()
+                ctype = getattr(node, "ControlTypeName", "") or ""
+                cls = (getattr(node, "ClassName", "") or "").lower()
+                aid = (getattr(node, "AutomationId", "") or "").lower()
+                radio_like = (
+                    ctype in ("RadioButtonControl", "CheckBoxControl")
+                    or "checkbox" in cls or "radiobutton" in cls
+                    or "check_box" in aid or "radio" in aid
+                )
+                small_clickable = (
+                    ctype in ("ButtonControl", "CustomControl")
+                    and 8 <= width <= 80 and 8 <= height <= 80
+                    and abs(width - height) <= 24
+                )
+                is_choice = (
+                    (radio_like and 8 <= width <= 80 and 8 <= height <= 80)
+                    or small_clickable
+                )
+                cx, cy = (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2
+                in_gutter = (gutter_left <= cx <= gutter_right
+                             and bounds.top + 42 <= cy <= bounds.bottom - 72)
+                if in_gutter and 8 <= width <= 100 and 8 <= height <= 100:
+                    gutter_samples.append("%s/%s/%s@%d,%d,%d,%d" % (
+                        ctype, cls, aid, rect.left, rect.top, rect.right, rect.bottom))
+                if is_choice and in_gutter and width > 0 and height > 0:
+                    controls.append(node)
+                children = node.GetChildren()
+            except Exception:
+                continue
+            for child in reversed(children or []):
+                stack.append((child, depth + 1))
+
+        controls.sort(key=lambda c: (c.BoundingRectangle.top,
+                                     c.BoundingRectangle.left))
+        result, centers = [], set()
+        for control in controls:
+            r = control.BoundingRectangle
+            center = (round((r.left + r.right) / 2), round((r.top + r.bottom) / 2))
+            if center not in centers:
+                centers.add(center)
+                result.append(control)
+        if not result:
+            wxlog.warning(
+                "\u6536\u85cf\u5217\u8868\u672a\u5339\u914d\u5230\u9009\u62e9\u5668\uff1abounds=%s\uff0c\u5de6\u4fa7\u5c0f\u63a7\u4ef6=%s",
+                (bounds.left, bounds.top, bounds.right, bounds.bottom),
+                "; ".join(gutter_samples[:12]) or "none")
+        return result
+
+    @staticmethod
+    def _favorite_picker_send_button(picker):
+        """Find the bottom ``发送`` action in the favorites picker."""
+        if picker is None:
+            return None
+        try:
+            bounds = picker.BoundingRectangle
+        except Exception:
+            return None
+        stack, seen = [(picker, 0)], set()
+        while stack:
+            node, depth = stack.pop()
+            if depth > 35:
+                continue
+            try:
+                key = _control_key(node)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rect = node.BoundingRectangle
+                name = (getattr(node, "Name", "") or "").strip()
+                # Selecting more than one item changes the caption from
+                # ``发送`` to ``发送 (2)`` (some builds use full-width
+                # parentheses). Keep the geometry guard so a similarly named
+                # control elsewhere in the picker cannot be clicked.
+                send_caption = bool(re.fullmatch(
+                    r"(?:发送|Send)(?:\s*[（(]\s*\d+\s*[)）])?", name,
+                    re.IGNORECASE,
+                ))
+                if (send_caption
+                        and (getattr(node, "ControlTypeName", "") or "") in
+                            ("ButtonControl", "CustomControl")
+                        and rect.top >= bounds.bottom - 115
+                        and rect.left >= bounds.left + bounds.width() * 0.45):
+                    return node
+                children = node.GetChildren()
+            except Exception:
+                continue
+            for child in reversed(children or []):
+                stack.append((child, depth + 1))
+        return None
+
+    def send_favorites(self, count: int, who: str = "文件传输助手",
+                       checkpoint=None) -> dict:
+        """In the ``发送收藏给`` picker, select the first N items and send once."""
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            return {"requested": 0, "sent": 0,
+                    "failed": [{"index": 0, "reason": "收藏数量无效"}]}
+        if count <= 0:
+            return {"requested": 0, "sent": 0, "failed": []}
+        if not self.ensure_window():
+            return {"requested": count, "sent": 0,
+                    "failed": [{"index": 0, "reason": "微信窗口不可用"}]}
+
+        result = {"requested": count, "sent": 0, "failed": []}
+        if not self._open_chat_favorites_picker(who):
+            result["failed"].append({
+                "index": 0,
+                "reason": getattr(self, "_last_favorite_open_error", "")
+                         or "\u65e0\u6cd5\u6253\u5f00\u4f1a\u8bdd\u5de5\u5177\u680f\u7684\u6536\u85cf\u5165\u53e3",
+            })
+            return result
+        picker = None
+        for _ in range(20):
+            pair = self._favorite_picker_window()
+            if pair:
+                _hwnd, picker = pair
+                break
+            time.sleep(0.2)
+        if picker is None:
+            result["failed"].append({"index": 0, "reason": "发送收藏选择窗口未出现"})
+            return result
+
+        choices = self._favorite_picker_choices(picker)
+        if len(choices) < count:
+            result["failed"].append({
+                "index": 0,
+                "reason": "选择窗口当前只识别到 %d 条收藏，无法安全选择前 %d 条" %
+                         (len(choices), count),
+            })
+            return result
+        for index, choice in enumerate(choices[:count], 1):
+            try:
+                if checkpoint is not None:
+                    checkpoint()
+                if not self._click_ctrl(choice):
+                    raise RuntimeError("无法勾选第 %d 条收藏" % index)
+                time.sleep(0.15)
+            except Exception as exc:
+                result["failed"].append({"index": index, "reason": str(exc)})
+                return result
+
+        pair = self._favorite_picker_window()
+        picker = pair[1] if pair else None
+        send = self._favorite_picker_send_button(picker)
+        if send is None:
+            result["failed"].append({"index": 0, "reason": "选择收藏后没有找到发送按钮"})
+            return result
+        try:
+            if not bool(getattr(send, "IsEnabled", True)):
+                result["failed"].append({"index": 0, "reason": "发送按钮仍不可用，收藏可能未选中"})
+                return result
+            if checkpoint is not None:
+                checkpoint()
+            if not self._click_ctrl(send):
+                result["failed"].append({"index": 0, "reason": "无法点击收藏发送按钮"})
+                return result
+        except Exception as exc:
+            result["failed"].append({"index": 0, "reason": str(exc)})
+            return result
+        result["sent"] = count
+        # 不让任务下一步停在收藏页；恢复文件传输助手会话，便于后续提醒/日志。
+        try:
+            self.back_to_chat_tab()
+            self.open_chat(who)
+        except Exception:
+            pass
+        return result
 
     def voice_call(self, who: Optional[str] = None, video: bool = False) -> bool:
         """发起语音/视频通话（点击标题栏通话按钮 → 选择菜单项）。
