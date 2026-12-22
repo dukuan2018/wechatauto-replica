@@ -11,6 +11,7 @@ import queue
 import random
 import re
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -50,7 +51,7 @@ from wechatauto.friend_task import (
 
 
 # 桌面端发布版本；每次发布新版本时只递增小版本号。
-DESKTOP_VERSION = "v2.11"
+DESKTOP_VERSION = "v2.15"
 SMALL_SPINBOX_WIDTH = 6
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -70,6 +71,22 @@ DISCLAIMER_TEXT = (
 )
 
 AUTH_STATE_ENTROPY = b"wechatauto-friend-helper-v1"
+
+
+def _asset_path(name: str) -> Path:
+    """返回开发环境或 PyInstaller 单文件解包目录中的资源路径。"""
+    candidates = [Path(__file__).resolve().parent / "assets" / name]
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if bundle_dir:
+        bundle_root = Path(bundle_dir)
+        candidates.extend((
+            bundle_root / "wechatauto" / "assets" / name,
+            bundle_root / "assets" / name,
+        ))
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
 
 
 def _auth_state_path() -> Path:
@@ -1140,8 +1157,8 @@ class PhoneFriendApp:
 
         self.account_var = tk.StringVar()
         self.label_var = tk.StringVar(value="")
-        self.interval_min_var = tk.StringVar(value="30")
-        self.interval_max_var = tk.StringVar(value="60")
+        self.interval_min_var = tk.StringVar(value="120")
+        self.interval_max_var = tk.StringVar(value="180")
         self.count_var = tk.StringVar(value="有效手机号：0")
         self.add_type_var = tk.StringVar(value="PHONE")
         self.group_var = tk.StringVar()
@@ -1163,8 +1180,16 @@ class PhoneFriendApp:
         self.recovery_hours_var = tk.StringVar(value="8")
         self.start_enabled_var = tk.BooleanVar(value=False)
         self.start_time_var = tk.StringVar(value="09:00")
+        self.start_hour_var = tk.StringVar(value="09")
+        self.start_minute_var = tk.StringVar(value="00")
         self.pause_enabled_var = tk.BooleanVar(value=False)
         self.pause_time_var = tk.StringVar(value="18:00")
+        self.pause_hour_var = tk.StringVar(value="18")
+        self.pause_minute_var = tk.StringVar(value="00")
+        self.start_hour_var.trace_add("write", lambda *_: self._sync_clock_value("start"))
+        self.start_minute_var.trace_add("write", lambda *_: self._sync_clock_value("start"))
+        self.pause_hour_var.trace_add("write", lambda *_: self._sync_clock_value("pause"))
+        self.pause_minute_var.trace_add("write", lambda *_: self._sync_clock_value("pause"))
         self.gender_vars = {key: tk.BooleanVar(value=True)
                             for key in ("male", "female", "unknown")}
         self.remark_prefix_var = tk.StringVar()
@@ -1202,8 +1227,102 @@ class PhoneFriendApp:
         self.root.after(250, self.refresh_accounts)
         self.root.after(300, self._check_device_activation)
 
+    def _apply_window_icon(self) -> None:
+        """窗口创建后设置 Tk 图标及 Windows 标题栏的大、小图标。"""
+        try:
+            icon_path = _asset_path("app_icon.ico")
+            # 某些 PyInstaller/Tk 组合不接受临时解包目录中的 iconbitmap，
+            # 该调用失败时仍继续使用 Win32 WM_SETICON 设置真实标题栏图标。
+            try:
+                self.root.iconbitmap(default=str(icon_path))
+            except tk.TclError as exc:
+                wxlog.debug("Tk iconbitmap 设置失败，继续使用 Win32 图标：%s", exc)
+            if self._window_icon_image is not None:
+                try:
+                    self.root.iconphoto(True, self._window_icon_image)
+                except tk.TclError as exc:
+                    wxlog.debug("Tk iconphoto 设置失败，继续使用 Win32 图标：%s", exc)
+            self.root.update_idletasks()
+
+            image_icon = 1
+            load_from_file = 0x0010
+            wm_seticon = 0x0080
+            icon_small, icon_big = 0, 1
+            user32 = ctypes.windll.user32
+            user32.LoadImageW.argtypes = (
+                wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                ctypes.c_int, ctypes.c_int, wintypes.UINT)
+            user32.LoadImageW.restype = wintypes.HANDLE
+
+            handles = getattr(self, "_native_icon_handles", None)
+            if handles:
+                small_handle, big_handle = handles
+            else:
+                small_handle = user32.LoadImageW(
+                    None, str(icon_path), image_icon, 16, 16, load_from_file)
+                big_handle = user32.LoadImageW(
+                    None, str(icon_path), image_icon, 32, 32, load_from_file)
+                if not small_handle or not big_handle:
+                    raise OSError("无法从 app_icon.ico 加载标题栏图标")
+                self._native_icon_handles = (small_handle, big_handle)
+
+            # winfo_id() 在部分 Tk 版本中返回内容区子窗口。除向上查找父
+            # 窗口外，再枚举当前进程的顶层窗口，确保 WM_SETICON 发给真正
+            # 带标题栏的 HWND。该方式不依赖分辨率、窗口尺寸或进程号固定值。
+            targets = set()
+            hwnd = int(self.root.winfo_id())
+            while hwnd:
+                targets.add(hwnd)
+                hwnd = int(user32.GetParent(hwnd) or 0)
+
+            current_pid = os.getpid()
+
+            def collect_window(candidate, _extra):
+                try:
+                    _thread_id, process_id = win32process.GetWindowThreadProcessId(candidate)
+                    if process_id == current_pid:
+                        targets.add(int(candidate))
+                except OSError:
+                    pass
+                return True
+
+            win32gui.EnumWindows(collect_window, None)
+            for target in targets:
+                win32gui.SendMessage(target, wm_seticon, icon_small, int(small_handle))
+                win32gui.SendMessage(target, wm_seticon, icon_big, int(big_handle))
+            wxlog.debug("已设置窗口标题栏图标：PID=%s HWND=%s", current_pid,
+                        ",".join(hex(item) for item in sorted(targets)))
+        except (OSError, ValueError, TypeError, tk.TclError) as exc:
+            wxlog.warning("设置窗口标题栏图标失败：%s", exc)
+
     def _build_ui(self) -> None:
         self.root.title("微信好友批量添加 %s" % DESKTOP_VERSION)
+        logo_path = _asset_path("app_logo.png")
+        icon_path = _asset_path("app_icon.ico")
+        self._window_icon_image = None
+        self._header_logo_image = None
+        try:
+            with Image.open(logo_path) as source_logo:
+                logo_image = source_logo.convert("RGBA")
+                window_icon = logo_image.resize((64, 64), Image.Resampling.LANCZOS)
+                header_logo = logo_image.resize((38, 38), Image.Resampling.LANCZOS)
+            self._window_icon_image = ImageTk.PhotoImage(window_icon)
+            self._header_logo_image = ImageTk.PhotoImage(header_logo)
+        except (OSError, ValueError, tk.TclError) as exc:
+            wxlog.warning("加载应用 Logo 失败：%s", exc)
+        try:
+            self.root.iconbitmap(default=str(icon_path))
+        except tk.TclError as exc:
+            wxlog.debug("初次设置 Tk iconbitmap 失败：%s", exc)
+        if self._window_icon_image is not None:
+            try:
+                self.root.iconphoto(True, self._window_icon_image)
+            except tk.TclError as exc:
+                wxlog.debug("初次设置 Tk iconphoto 失败：%s", exc)
+        # 等 HWND 完成创建后重复应用，兼容 PyInstaller 单文件父子进程。
+        self.root.after_idle(self._apply_window_icon)
+        self.root.after(500, self._apply_window_icon)
+        self.root.after(1500, self._apply_window_icon)
         self.root.geometry("1240x900")
         self.root.minsize(1080, 800)
         style = ttk.Style(self.root)
@@ -1241,6 +1360,10 @@ class PhoneFriendApp:
         style.configure("TEntry", padding=3)
         style.configure("TSpinbox", padding=3)
         style.configure("TCombobox", padding=3)
+        style.map("Clock.TCombobox",
+                   fieldbackground=[("disabled", "#e2e6eb"), ("readonly", "#ffffff")],
+                   foreground=[("disabled", "#697386"), ("readonly", "#202938")],
+                   arrowcolor=[("disabled", "#687385"), ("readonly", "#344054")])
         self.root.configure(bg="#f3f5f7")
         outer = ttk.Frame(self.root, padding=6)
         outer.pack(fill="both", expand=True)
@@ -1249,7 +1372,24 @@ class PhoneFriendApp:
         header = ttk.Frame(outer)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 7))
         header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="微信好友批量添加", style="Header.TLabel").grid(row=0, column=0, sticky="w")
+        brand = ttk.Frame(header)
+        brand.grid(row=0, column=0, sticky="w")
+        if self._header_logo_image is not None:
+            ttk.Label(brand, image=self._header_logo_image).grid(row=0, column=0, padx=(0, 8))
+        ttk.Label(brand, text="微信好友批量添加", style="Header.TLabel").grid(row=0, column=1, sticky="w")
+        self.update_button = tk.Button(
+            brand, text="检查更新", command=self.check_for_updates,
+            bg="#07a35a", fg="white", activebackground="#078f4f",
+            activeforeground="white", relief="flat", padx=12, pady=4,
+            cursor="hand2")
+        self.update_button.grid(row=0, column=2, padx=(14, 0))
+        self.support_button = tk.Button(
+            brand, text="联系客服", command=self.show_customer_service,
+            bg="#07a35a", fg="white", activebackground="#078f4f",
+            activeforeground="white", relief="flat", padx=12, pady=4,
+            cursor="hand2")
+        self.support_button.grid(row=0, column=3, padx=(8, 0))
+        self.support_button.grid_remove()
         auth_controls = ttk.Frame(header)
         auth_controls.grid(row=0, column=1, sticky="e")
         self.device_id_var = tk.StringVar(value="设备标识：" + self.device_id)
@@ -1301,11 +1441,11 @@ class PhoneFriendApp:
         self.interval_max_spin.grid(row=0, column=2, sticky="ew")
         self.start_time_check = ttk.Checkbutton(timing, style="Tick.TCheckbutton", text="定时启动", variable=self.start_enabled_var, command=self._update_timing_inputs)
         self.start_time_check.grid(row=0, column=1, sticky="w")
-        self.start_time_entry = ttk.Entry(timing, textvariable=self.start_time_var, width=8)
+        self.start_time_entry = self._create_clock_dropdown(timing, self.start_hour_var, self.start_minute_var)
         self.start_time_entry.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=(3, 0))
         self.pause_time_check = ttk.Checkbutton(timing, style="Tick.TCheckbutton", text="定时暂停", variable=self.pause_enabled_var, command=self._update_timing_inputs)
         self.pause_time_check.grid(row=0, column=2, sticky="w")
-        self.pause_time_entry = ttk.Entry(timing, textvariable=self.pause_time_var, width=8)
+        self.pause_time_entry = self._create_clock_dropdown(timing, self.pause_hour_var, self.pause_minute_var)
         self.pause_time_entry.grid(row=1, column=2, sticky="ew", padx=(0, 12), pady=(3, 0))
         self.recovery_check = ttk.Checkbutton(timing, style="Tick.TCheckbutton", text="频繁恢复（小时）", variable=self.recovery_enabled_var, command=self._update_timing_inputs)
         self.recovery_check.grid(row=0, column=3, sticky="w")
@@ -1480,11 +1620,56 @@ class PhoneFriendApp:
             self.phone_type_radio, self.group_type_radio, self.save_button] + self.gender_checks
         self._update_timing_inputs()
 
+    @staticmethod
+    def _create_clock_dropdown(parent, hour_var, minute_var):
+        clock = ttk.Frame(parent)
+        clock.columnconfigure(0, weight=1)
+        clock.columnconfigure(2, weight=1)
+        hour = ttk.Combobox(clock, textvariable=hour_var, width=2, style="Clock.TCombobox",
+                            values=tuple("%02d" % value for value in range(24)),
+                            state="readonly")
+        hour.grid(row=0, column=0, sticky="ew")
+        ttk.Label(clock, text="时").grid(row=0, column=1, padx=(2, 5))
+        minute = ttk.Combobox(clock, textvariable=minute_var, width=2, style="Clock.TCombobox",
+                              values=tuple("%02d" % value for value in range(60)),
+                              state="readonly")
+        minute.grid(row=0, column=2, sticky="ew")
+        ttk.Label(clock, text="分").grid(row=0, column=3, padx=(2, 0))
+        clock.hour_entry = hour
+        clock.minute_entry = minute
+        return clock
+
+    def _sync_clock_value(self, which: str) -> None:
+        if which == "start":
+            hour, minute, target = self.start_hour_var, self.start_minute_var, self.start_time_var
+        else:
+            hour, minute, target = self.pause_hour_var, self.pause_minute_var, self.pause_time_var
+        if hour.get().isdigit() and minute.get().isdigit():
+            target.set("%02d:%02d" % (int(hour.get()), int(minute.get())))
+
+    def _set_clock_value(self, which: str, value: str) -> None:
+        try:
+            hour, minute = value.split(":", 1)
+            hour_value, minute_value = int(hour), int(minute)
+            if not (0 <= hour_value < 24 and 0 <= minute_value < 60):
+                raise ValueError
+        except (AttributeError, ValueError):
+            return
+        if which == "start":
+            self.start_hour_var.set("%02d" % hour_value)
+            self.start_minute_var.set("%02d" % minute_value)
+        else:
+            self.pause_hour_var.set("%02d" % hour_value)
+            self.pause_minute_var.set("%02d" % minute_value)
+
     def _update_timing_inputs(self) -> None:
-        for widget, enabled in ((self.start_time_entry, self.start_enabled_var.get()),
-                                (self.pause_time_entry, self.pause_enabled_var.get()),
-                                (self.recovery_spin, self.recovery_enabled_var.get())):
-            widget.configure(state="normal" if self._inputs_enabled and enabled else "disabled")
+        for frame, enabled in ((self.start_time_entry, self.start_enabled_var.get()),
+                               (self.pause_time_entry, self.pause_enabled_var.get())):
+            state = "readonly" if self._inputs_enabled and enabled else "disabled"
+            frame.hour_entry.configure(state=state)
+            frame.minute_entry.configure(state=state)
+        self.recovery_spin.configure(
+            state="normal" if self._inputs_enabled and self.recovery_enabled_var.get() else "disabled")
 
     def _update_remark_example(self, *_args) -> None:
         phone_suffix = (self.phone_suffix_var.get()
@@ -1736,6 +1921,8 @@ class PhoneFriendApp:
                              ("pause_time", self.pause_time_var), ("remark_prefix", self.remark_prefix_var),
                              ("group_count", self.group_count_var)):
                 var.set(str(values[key]))
+            self._set_clock_value("start", str(values["start_time"]))
+            self._set_clock_value("pause", str(values["pause_time"]))
             for key, var in (("recovery_enabled", self.recovery_enabled_var),
                              ("start_enabled", self.start_enabled_var), ("pause_enabled", self.pause_enabled_var),
                              ("date_suffix", self.date_suffix_var), ("phone_suffix", self.phone_suffix_var),
@@ -1865,7 +2052,7 @@ class PhoneFriendApp:
     def _load_client_settings(self, action: str) -> None:
         token = self.auth_token
         if action != "support" and not token:
-            messagebox.showwarning("需要登录", "请先登录后再使用此功能。", parent=self.root)
+            messagebox.showwarning("需要激活", "请先激活后再使用此功能。", parent=self.root)
             return
 
         def worker() -> None:
@@ -2159,19 +2346,27 @@ class PhoneFriendApp:
         dialog.resizable(False, False)
         frame = ttk.Frame(dialog, padding=18)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="设备唯一标识").grid(row=0, column=0, sticky="w")
-        id_entry = ttk.Entry(frame, width=48)
+        ttk.Label(frame, text="设备标识").grid(row=0, column=0, columnspan=2, sticky="w")
+        id_entry = ttk.Entry(frame, width=40)
         id_entry.insert(0, self.device_id)
         id_entry.configure(state="readonly")
         id_entry.grid(row=1, column=0, sticky="ew", pady=(4, 12))
-        ttk.Label(frame, text="请输入激活码").grid(row=2, column=0, sticky="w")
+        copy_button = ttk.Button(frame, text="复制", width=8)
+        copy_button.grid(row=1, column=1, sticky="e", padx=(8, 0), pady=(4, 12))
+        def copy_device_id():
+            dialog.clipboard_clear()
+            dialog.clipboard_append(self.device_id)
+            copy_button.configure(text="已复制")
+            copy_button.after(1200, lambda: copy_button.winfo_exists() and copy_button.configure(text="复制"))
+        copy_button.configure(command=copy_device_id)
+        ttk.Label(frame, text="请输入激活码").grid(row=2, column=0, columnspan=2, sticky="w")
         code_var = tk.StringVar()
         code_entry = ttk.Entry(frame, textvariable=code_var, width=34)
-        code_entry.grid(row=3, column=0, sticky="ew", pady=(4, 12))
+        code_entry.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 12))
         status_var = tk.StringVar(value="激活后有效期会从当前到期时间顺延。")
-        ttk.Label(frame, textvariable=status_var, style="Muted.TLabel", wraplength=360).grid(row=4, column=0, sticky="w")
+        ttk.Label(frame, textvariable=status_var, style="Muted.TLabel", wraplength=360).grid(row=4, column=0, columnspan=2, sticky="w")
         actions = ttk.Frame(frame)
-        actions.grid(row=5, column=0, sticky="e", pady=(14, 0))
+        actions.grid(row=5, column=0, columnspan=2, sticky="e", pady=(14, 0))
         def submit():
             code = code_var.get().strip()
             if not code:
@@ -3328,6 +3523,10 @@ class PhoneFriendApp:
                         self.login_button.configure(text="续费", state="normal")
                 elif kind == "device_status":
                     data, error = item[1], item[2]
+                    if int(data.get("showCustomerService") or 0) == 1:
+                        self.support_button.grid()
+                    else:
+                        self.support_button.grid_remove()
                     self.login_button.configure(text="续费" if data.get("activated") else "激活", state="normal")
                     self.device_activated = bool(data.get("activated"))
                     self.device_expire_time = str(data.get("expireTime") or "")

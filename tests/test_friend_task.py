@@ -20,6 +20,10 @@ from wechatauto.group_friend import GroupAddFriendOps
 
 
 class FriendTaskTests(unittest.TestCase):
+    def test_default_random_application_interval(self):
+        self.assertEqual(DEFAULT_PARAMETERS["interval_min"], "120")
+        self.assertEqual(DEFAULT_PARAMETERS["interval_max"], "180")
+
     def test_round_robin_skips_paused_and_restores_after_deadline(self):
         schedule = AccountSchedule(["a", "b", "c"])
         self.assertEqual(schedule.take(0), "a")

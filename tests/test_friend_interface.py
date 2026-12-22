@@ -8,8 +8,31 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from wechatauto.friend_task import DEFAULT_PARAMETERS
-from wechatauto.phone_friend_gui import LoggedAccount, PhoneFriendApp, TaskConfig
+from wechatauto.phone_friend_gui import (
+    ControlledPhoneAddFriendOps, LoggedAccount, PhoneFriendApp, TaskConfig,
+)
 from wechatauto.group_friend import GroupAddFriendOps
+
+
+class GroupGenderFilterTests(unittest.TestCase):
+    def test_group_member_gender_mismatch_skips_before_sending_request(self):
+        ops = ControlledPhoneAddFriendOps(Mock(), uia=Mock(), db=Mock())
+        ops.allowed_genders = ("female",)
+        ops.open_group = Mock(return_value={"ok": True})
+        ops.open_panel = Mock(return_value={"ok": True})
+        ops.main_window = Mock(return_value=object())
+        ops._find = Mock(return_value=object())
+        row = type("Row", (), {"Name": "群成员"})()
+        ops.search_member = Mock(return_value={"ok": True, "rows": [row], "row": row})
+        ops.open_card = Mock(return_value={"ok": True, "card": object(), "row_name": "群成员"})
+        ops._names = Mock(return_value=["性别：男"])
+        ops.send_request = Mock()
+
+        result = ops.add("测试群", "群成员")
+
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["reason"].startswith("gender-filter"))
+        ops.send_request.assert_not_called()
 
 
 class FriendInterfaceTests(unittest.TestCase):
@@ -33,6 +56,16 @@ class FriendInterfaceTests(unittest.TestCase):
             self.root.after_cancel(callback)
         self.root.destroy()
         self.stack.close()
+
+    def test_update_button_is_left_of_customer_service_button(self):
+        app = self.app
+        self.assertEqual(app.update_button.cget("text"), "检查更新")
+        self.assertEqual(app.update_button.winfo_parent(), app.support_button.winfo_parent())
+        app.support_button.grid()
+        self.assertLess(int(app.update_button.grid_info()["column"]),
+                        int(app.support_button.grid_info()["column"]))
+        app.support_button.grid_remove()
+        self.assertEqual(str(app.update_button.cget("state")), "normal")
 
     def test_phone_multiselect_group_single_and_preserve_phone_selection(self):
         app = self.app
@@ -104,10 +137,52 @@ class FriendInterfaceTests(unittest.TestCase):
         app._set_inputs_enabled(False)
         self.assertTrue(all(str(button.cget("state")) == "disabled" for button in app.account_buttons))
         app._set_inputs_enabled(True)
-        self.assertEqual(str(app.start_time_entry.cget("state")), "disabled")
+        self.assertEqual(str(app.start_time_entry.hour_entry.cget("state")), "disabled")
+        self.assertEqual(str(app.start_time_entry.minute_entry.cget("state")), "disabled")
         app.start_enabled_var.set(True)
         app._update_timing_inputs()
-        self.assertEqual(str(app.start_time_entry.cget("state")), "normal")
+        self.assertEqual(str(app.start_time_entry.hour_entry.cget("state")), "readonly")
+        self.assertEqual(str(app.start_time_entry.minute_entry.cget("state")), "readonly")
+
+    def test_timing_defaults_and_time_inputs_are_readonly_dropdowns(self):
+        app = self.app
+        ttk = __import__("tkinter").ttk
+        self.assertEqual(app.interval_min_var.get(), "120")
+        self.assertEqual(app.interval_max_var.get(), "180")
+        for clock in (app.start_time_entry, app.pause_time_entry):
+            self.assertIsInstance(clock.hour_entry, ttk.Combobox)
+            self.assertIsInstance(clock.minute_entry, ttk.Combobox)
+            self.assertEqual(len(clock.hour_entry.cget("values")), 24)
+            self.assertEqual(len(clock.minute_entry.cget("values")), 60)
+            self.assertEqual(str(clock.hour_entry.cget("state")), "disabled")
+            self.assertEqual(str(clock.minute_entry.cget("state")), "disabled")
+        self.assertEqual(app.start_time_var.get(), "09:00")
+        self.assertEqual(app.pause_time_var.get(), "18:00")
+        app.start_hour_var.set("07")
+        app.start_minute_var.set("35")
+        self.assertEqual(app.start_time_var.get(), "07:35")
+        app.start_enabled_var.set(True)
+        app._update_timing_inputs()
+        self.assertEqual(str(app.start_time_entry.hour_entry.cget("state")), "readonly")
+        self.assertEqual(str(app.start_time_entry.minute_entry.cget("state")), "readonly")
+
+    def test_activation_dialog_shows_device_label_and_copy_button(self):
+        app = self.app
+        app.open_activation_dialog()
+        dialog = next(child for child in app.root.winfo_children()
+                      if isinstance(child, tk.Toplevel))
+        def descendants(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from descendants(child)
+        widgets = list(descendants(dialog))
+        labels = [widget.cget("text") for widget in widgets
+                  if isinstance(widget, __import__("tkinter").ttk.Label)]
+        buttons = [widget for widget in widgets
+                   if isinstance(widget, __import__("tkinter").ttk.Button)]
+        self.assertIn("设备标识", labels)
+        self.assertNotIn("设备唯一标识", labels)
+        self.assertTrue(any(button.cget("text") == "复制" for button in buttons))
 
     def test_greeting_settings_uses_readonly_favorite_count_dropdown(self):
         app = self.app
@@ -125,7 +200,7 @@ class FriendInterfaceTests(unittest.TestCase):
             self.assertEqual(str(combo.cget("state")), "readonly")
             test_button = next(widget for widget in descendants(dialog)
                                if isinstance(widget, __import__("tkinter").ttk.Button)
-                               and widget.cget("text") == "测试发送前2条收藏")
+                               and widget.cget("text") == "测试发送")
             self.assertTrue(test_button.winfo_exists())
             dialog.destroy()
 

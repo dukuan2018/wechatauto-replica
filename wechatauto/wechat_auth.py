@@ -318,7 +318,7 @@ class WechatAuthClient:
             raise WechatAuthError("登录接口 HTTP %s：%s" % (exc.code, detail)) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise WechatAuthError(
-                "登录服务暂不可用，请确认 RuoYi-Lxz 登录接口已启动：%s" % exc) from exc
+                "登录服务暂不可用，请确认登录接口已启动：%s" % exc) from exc
         if len(payload) > 1024 * 1024:
             raise WechatAuthError("登录接口返回内容过大")
         try:

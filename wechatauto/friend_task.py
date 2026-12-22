@@ -15,7 +15,7 @@ DEFAULT_PARAMETERS = {
     "message": "", "label": "", "remark_prefix": "", "date_suffix": False, "phone_suffix": False, "keep_nickname": False,
     "greet_enabled": False, "greet_messages": ["", "", ""],
     "greet_favorites": False, "greet_favorite_count": "1",
-    "interval_min": "30", "interval_max": "60", "round_minutes": "0",
+    "interval_min": "120", "interval_max": "180", "round_minutes": "0",
     "recovery_enabled": True, "recovery_hours": "8",
     "start_enabled": False, "start_time": "09:00",
     "pause_enabled": False, "pause_time": "18:00",

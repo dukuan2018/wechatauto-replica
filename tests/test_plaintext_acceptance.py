@@ -8,7 +8,9 @@ import unittest
 from pathlib import Path
 
 from wechatauto.friend_greeting import PendingGreeting
-from wechatauto.plaintext_acceptance import ACCEPTANCE_TEXT, PlaintextAcceptanceReader
+from wechatauto.plaintext_acceptance import (
+    ACCEPTANCE_PREVIEW, ACCEPTANCE_TEXT, PlaintextAcceptanceReader,
+)
 
 
 @contextmanager
@@ -156,6 +158,74 @@ class PlaintextAcceptanceTests(unittest.TestCase):
         result = self.check()
         self.assertTrue(result["accepted"])
         self.assertEqual(result["message_key"][1], second.name)
+
+
+class FakeAcceptanceDatabase:
+    """只实现增量通过检测需要的数据库接口。"""
+
+    def __init__(self, summary="", contacts=None):
+        self.summary = summary
+        self.contacts = list(contacts or [])
+        self.contact_queries = []
+
+    def get_sessions(self, limit=300):
+        return [{"username": "wxid_target", "summary": self.summary}]
+
+    def get_messages(self, username, limit=30):
+        return [{"create_time": 110, "content": ACCEPTANCE_TEXT,
+                 "sender_username": username, "shard": "message_0.db",
+                 "local_id": 7}]
+
+    def search_contact(self, keyword):
+        self.contact_queries.append(keyword)
+        return [contact for contact in self.contacts
+                if keyword in str(contact.get("remark") or "")
+                or keyword in str(contact.get("username") or "")]
+
+    def get_contact_search_name(self, username):
+        return next((contact.get("remark") or contact.get("nick_name") or ""
+                     for contact in self.contacts
+                     if contact.get("username") == username), "")
+
+
+class DatabaseAcceptanceOrderTests(unittest.TestCase):
+    def setUp(self):
+        self.reader = PlaintextAcceptanceReader()
+        self.pending = PendingGreeting(
+            "account-a", "PHONE", "13800138000", "138****8000", sent_at=100.5)
+        self.contact = {"username": "wxid_target", "nick_name": "张三",
+                        "remark": "ss张三13800138000_20261221"}
+
+    def check(self, db):
+        return self.reader.check_many_databases(
+            [self.pending], {"account-a": db})[id(self.pending)]
+
+    def test_contact_is_not_queried_before_acceptance_message_appears(self):
+        db = FakeAcceptanceDatabase(contacts=[self.contact])
+        result = self.check(db)
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["reason"], "等待本次申请后的好友通过新消息")
+        self.assertEqual(db.contact_queries, [])
+
+    def test_acceptance_message_then_matches_phone_remark(self):
+        db = FakeAcceptanceDatabase(ACCEPTANCE_PREVIEW, [self.contact])
+        result = self.check(db)
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["username"], "wxid_target")
+        self.assertEqual(db.contact_queries, ["13800138000"])
+
+    def test_duplicate_phone_is_reported_only_after_acceptance_message(self):
+        duplicate = {"username": "wxid_other", "nick_name": "李四",
+                     "remark": "李四13800138000"}
+        db = FakeAcceptanceDatabase(contacts=[self.contact, duplicate])
+        first = self.check(db)
+        self.assertEqual(first["reason"], "等待本次申请后的好友通过新消息")
+        self.assertEqual(db.contact_queries, [])
+        db.summary = ACCEPTANCE_PREVIEW
+        second = self.check(db)
+        self.assertFalse(second["accepted"])
+        self.assertIn("匹配到2位联系人", second["reason"])
+
 
 
 if __name__ == "__main__":

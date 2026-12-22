@@ -52,11 +52,12 @@ class PlaintextAcceptanceReader:
         return results
 
     def check_many_databases(self, pending_items, databases):
-        """每账号扫描一次最新会话，只核对出现通过提示的目标消息。
+        """先扫描新通过消息，再按备注手机号关联本次申请。
 
         ``databases`` 按 PendingGreeting.account_id 映射到对应账号的 WeChatDB。
-        不遍历所有好友消息。先读一次会话摘要，只有摘要出现通过提示时才读该
-        会话最近消息；再用本次申请的手机号备注或群 wxid 关联待处理项。
+        每个账号先读取一次会话摘要；没有出现好友通过提示时，不提前查询联系人
+        备注。只有发现本次申请时间之后的通过消息，才用消息发送者的 wxid 与
+        手机号备注或群成员 wxid 关联待处理项。
         """
         results = {}
         grouped = {}
@@ -68,34 +69,24 @@ class PlaintextAcceptanceReader:
                 for item in items:
                     results[id(item)] = {"accepted": False, "reason": "未绑定当前微信账号的消息库"}
                 continue
-            by_username = {}
             try:
-                # 只为本任务的待处理申请建立关联，不遍历整个联系人列表。
+                valid_items = []
                 for item in items:
                     key = id(item)
                     if item.sent_at <= 0:
                         results[key] = {"accepted": False, "reason": "缺少本次申请时间，跳过历史消息"}
                         continue
-                    matches = self._database_contact_matches(db, item)
-                    if len(matches) != 1:
-                        reason = ("联系人备注手机号未唯一匹配" if item.target_type == "PHONE"
-                                  else "联系人微信标识未唯一匹配")
-                        results[key] = {"accepted": False, "reason": reason}
-                        continue
-                    username = str(matches[0].get("username") or "").strip()
-                    if not username or username.endswith("@chatroom"):
-                        results[key] = {"accepted": False, "reason": "未取得个人会话身份"}
-                        continue
-                    by_username.setdefault(username, []).append(item)
+                    valid_items.append(item)
                     results[key] = {"accepted": False, "reason": "等待本次申请后的好友通过新消息"}
+                if not valid_items:
+                    continue
 
-                # 一次读取账号会话摘要；只有出现系统通过提示的行才查具体消息。
+                # 先读取会话摘要。没有新通过提示时，不读取或匹配任何联系人备注。
                 candidates = [session for session in db.get_sessions(limit=300)
                               if ACCEPTANCE_PREVIEW in str(session.get("summary") or "")]
                 for session in candidates:
                     username = str(session.get("username") or "").strip()
-                    matched_items = by_username.get(username, ())
-                    if not username or not matched_items:
+                    if not username or username.endswith("@chatroom"):
                         continue
                     messages = db.get_messages(username, limit=30)
                     acceptance = None
@@ -114,16 +105,46 @@ class PlaintextAcceptanceReader:
                                 continue
                         if (str(message.get("sender_username") or "") == username
                                 and isinstance(content, str)
-                                and content.strip().rstrip("。！!") == ACCEPTANCE_TEXT):
+                                and content.strip().rstrip("。！!") == ACCEPTANCE_TEXT
+                                and any(created >= item.sent_at for item in valid_items)):
                             acceptance = (message, created)
                             break
                     if acceptance is None:
                         continue
+
                     message, created = acceptance
-                    eligible = [item for item in matched_items if created >= item.sent_at]
-                    if len(eligible) != 1:
+                    eligible = [item for item in valid_items if created >= item.sent_at]
+                    matched_items = []
+                    for item in eligible:
+                        key = id(item)
+                        if item.target_type != "PHONE":
+                            if item.target_id == username:
+                                matched_items.append(item)
+                            continue
+                        matches = self._database_contact_matches(db, item)
+                        matched_usernames = {str(contact.get("username") or "").strip()
+                                             for contact in matches}
+                        if username not in matched_usernames:
+                            continue
+                        if len(matches) == 1:
+                            matched_items.append(item)
+                        else:
+                            results[key] = {
+                                "accepted": False,
+                                "reason": "发现好友通过消息，但手机号备注匹配到%d位联系人，无法唯一确定" %
+                                          len(matches),
+                            }
+
+                    if len(matched_items) != 1:
+                        if len(matched_items) > 1:
+                            for item in matched_items:
+                                results[id(item)] = {
+                                    "accepted": False,
+                                    "reason": "同一好友通过消息匹配到多条本次申请，暂不打招呼",
+                                }
                         continue
-                    item = eligible[0]
+
+                    item = matched_items[0]
                     key = id(item)
                     owner_key = (account_id, username)
                     if self._owners.get(owner_key, key) != key:

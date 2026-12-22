@@ -41,6 +41,7 @@ exe = EXE(
     a.datas,
     [],
     name='微信好友批量添加',
+    icon=str(Path(SPECPATH) / "wechatauto" / "assets" / "app_icon.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
