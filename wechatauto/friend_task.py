@@ -15,7 +15,7 @@ DEFAULT_PARAMETERS = {
     "message": "", "label": "", "remark_prefix": "", "date_suffix": False, "phone_suffix": False, "keep_nickname": False,
     "greet_enabled": False, "greet_messages": ["", "", ""],
     "greet_favorites": False, "greet_favorite_count": "1",
-    "interval_min": "120", "interval_max": "180", "round_minutes": "0",
+    "interval_min": "120", "interval_max": "180", "account_interval": "10", "round_minutes": "0",
     "recovery_enabled": True, "recovery_hours": "8",
     "start_enabled": False, "start_time": "09:00",
     "pause_enabled": False, "pause_time": "18:00",
@@ -132,7 +132,10 @@ class AccountSchedule:
             account = self.accounts[index]
             if self.paused_until.get(account, 0) <= now:
                 self.cursor = (index + 1) % len(self.accounts)
-                self.completed_round = self.cursor == 0
+                # 本轮后面的账号均不可用时，当前账号就是本轮最后一个。
+                self.completed_round = not any(
+                    self.paused_until.get(other, 0) <= now
+                    for other in self.accounts[index + 1:])
                 return account
         return None
 

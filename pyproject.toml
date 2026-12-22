@@ -38,6 +38,7 @@ dependencies = [
     "pyautogui>=0.9.53",
     "opencv-python>=4.8.0",
     "qrcode[pil]>=7.4",
+    "certifi>=2024.2.2",
 ]
 
 [project.scripts]
@@ -59,3 +60,4 @@ include = ["wechatauto*"]
 [tool.setuptools.package-data]
 wechatauto = ["py.typed"]
 "wechatauto.assets" = ["*.png"]
+

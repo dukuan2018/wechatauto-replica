@@ -23,6 +23,17 @@ class FriendTaskTests(unittest.TestCase):
     def test_default_random_application_interval(self):
         self.assertEqual(DEFAULT_PARAMETERS["interval_min"], "120")
         self.assertEqual(DEFAULT_PARAMETERS["interval_max"], "180")
+        self.assertEqual(DEFAULT_PARAMETERS["account_interval"], "10")
+
+    def test_round_ends_when_trailing_accounts_are_unavailable(self):
+        schedule = AccountSchedule(["a", "b", "c"])
+        schedule.suspend("c", 0, 8)
+        self.assertEqual(schedule.take(1), "a")
+        self.assertFalse(schedule.completed_round)
+        self.assertEqual(schedule.take(2), "b")
+        self.assertTrue(schedule.completed_round)
+        self.assertEqual(schedule.take(3), "a")
+        self.assertFalse(schedule.completed_round)
 
     def test_round_robin_skips_paused_and_restores_after_deadline(self):
         schedule = AccountSchedule(["a", "b", "c"])
@@ -78,17 +89,26 @@ class FriendTaskTests(unittest.TestCase):
             path = Path(directory) / "parameters.json"
             values = dict(DEFAULT_PARAMETERS, accounts=["a", "b"], remark_prefix="ss",
                           recovery_hours="8", keep_nickname=True, date_suffix=True, phone_suffix=True,
-                          token="secret", pid=123)
+                          account_interval="17.5", token="secret", pid=123)
             save_parameters(values, path)
             restored = load_parameters(path)
             self.assertEqual(restored["accounts"], ["a", "b"])
             self.assertEqual(restored["remark_prefix"], "ss")
+            self.assertEqual(restored["account_interval"], "17.5")
             self.assertTrue(restored["keep_nickname"])
             self.assertTrue(restored["date_suffix"])
             self.assertTrue(restored["phone_suffix"])
             self.assertNotIn("token", restored)
             self.assertNotIn("pid", restored)
             self.assertNotIn("secret", path.read_text(encoding="utf-8"))
+
+    def test_old_parameters_default_to_ten_seconds_between_accounts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "parameters.json"
+            path.write_text('{"interval_min":"30","interval_max":"60"}', encoding="utf-8")
+            restored = load_parameters(path)
+            self.assertEqual(restored["account_interval"], "10")
+            self.assertEqual(restored["interval_min"], "30")
 
     def test_gender_unknown_is_not_inferred_from_nickname(self):
         self.assertEqual(card_gender(["张三", "性别：男"]), "male")
@@ -260,6 +280,37 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(done[3], 1)
         self.assertTrue(any(event[0] == "log" and "勿重复发送" in event[2]
                             for event in app.events.queue))
+
+    def test_round_and_account_intervals_follow_actual_account_turns(self):
+        a = LoggedAccount("a", "wxid_a", "甲", 1, 11)
+        b = LoggedAccount("b", "wxid_b", "乙", 2, 22)
+        c = LoggedAccount("c", "wxid_c", "丙", 3, 33)
+        for accounts, wait, expected in (
+                ((a, b, c), 10, [10, 10, 150, 10, 10, 150]),
+                ((a, b), 7.5, [7.5, 150, 7.5, 150, 7.5, 150]),
+                ((a,), 10, [150] * 6)):
+            with self.subTest(accounts=len(accounts), account_interval=wait):
+                app = self.make_app()
+                ops = Mock()
+                ops.detect_risk_control.return_value = None
+                ops.dismiss_blocking_popups.return_value = 0
+                ops.add_phone.return_value = {"added": True, "reason": "ok"}
+                app._bind_task_account = Mock(side_effect=lambda account, conf: (account, ops))
+                phones = tuple("1380013800%d" % i for i in range(7))
+                config = TaskConfig(a, "", "", 120, 180, phones,
+                                    accounts=accounts, account_interval=wait)
+                with patch("wechatauto.phone_friend_gui._interactive_desktop_available", return_value=True), \
+                     patch("wechatauto.phone_friend_gui._is_live_account_window", return_value=True), \
+                     patch("wechatauto.phone_friend_gui._set_task_awake", return_value=True), \
+                     patch("wechatauto.phone_friend_gui.random.uniform", return_value=150):
+                    app._run_task(config, "token")
+                self.assertEqual([call.args[0] for call in app._wait_interval.call_args_list], expected)
+                records = [call.args[1] for call in app.auth_client.report_phone_result.call_args_list]
+                self.assertEqual([r["wxid"] for r in records],
+                                 [accounts[i % len(accounts)].wxid for i in range(7)])
+                self.assertEqual([r["phone"] for r in records], list(phones))
+                done = next(event for event in app.events.queue if event[0] == "done")
+                self.assertEqual(done[1:], ("completed", "任务完成", 7, 0, 0))
 
     def test_legacy_round_minutes_does_not_add_round_wait(self):
         app = self.make_app()

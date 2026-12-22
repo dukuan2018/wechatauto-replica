@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -18,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 import qrcode
+import certifi
 from io import BytesIO
 
 
@@ -263,7 +265,7 @@ class WechatAuthClient:
             raise WechatAuthError("二维码图片地址必须使用 HTTP 或 HTTPS")
         request = urllib.request.Request(url, headers={"Accept": "image/*"})
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=self.timeout, context=self._ssl_context()) as response:
                 content_type = response.headers.get("Content-Type", "")
                 payload = response.read(3 * 1024 * 1024 + 1)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -276,6 +278,13 @@ class WechatAuthClient:
 
     def avatar_bytes(self, source: str) -> bytes:
         return self.qr_image_bytes(source)
+
+    @staticmethod
+    def _ssl_context() -> ssl.SSLContext:
+        """Use OS trust roots plus the packaged, current Mozilla CA bundle."""
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=certifi.where())
+        return context
 
     def qr_code_bytes(self, content: str) -> bytes:
         """Encode arbitrary text as a local PNG QR code."""
@@ -303,7 +312,7 @@ class WechatAuthClient:
         request = urllib.request.Request(
             self.base_url + path, data=payload, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(request, timeout=self.timeout, context=self._ssl_context()) as response:
                 payload = response.read(1024 * 1024 + 1)
         except urllib.error.HTTPError as exc:
             detail = exc.read(4096).decode("utf-8", errors="replace")
@@ -364,3 +373,4 @@ class WechatAuthClient:
 
 __all__ = ["AuthUser", "QrLogin", "WechatAuthClient", "WechatAuthError",
            "WechatQuotaError"]
+

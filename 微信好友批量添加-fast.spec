@@ -13,6 +13,7 @@ datas = _build_config["device_config_data"](SPECPATH)
 binaries = []
 hiddenimports = ["win32timezone", "qrcode.image.pil"]
 datas += collect_data_files("wechatauto")
+datas += collect_data_files("certifi")
 tmp_ret = collect_all("uiautomation")
 datas += tmp_ret[0]
 binaries += tmp_ret[1]

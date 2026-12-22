@@ -26,6 +26,14 @@ class Response:
 
 
 class WechatAuthTests(unittest.TestCase):
+    def test_ssl_context_keeps_certificate_and_hostname_verification(self):
+        import ssl
+
+        context = WechatAuthClient._ssl_context()
+
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
     def test_default_backend_url_uses_production_api_prefix(self):
         with patch.dict(os.environ, {}, clear=True), \
              patch.object(WechatAuthClient, "_device_config_paths", return_value=[]):

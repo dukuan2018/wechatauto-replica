@@ -61,8 +61,8 @@ class PhoneFriendGuiTests(unittest.TestCase):
         app._log.assert_called_once()
         self.assertIn("好友甲", app._log.call_args.args[0])
 
-    def test_desktop_version_is_v2_11(self):
-        self.assertEqual(DESKTOP_VERSION, "v2.11")
+    def test_desktop_version_is_v2_16(self):
+        self.assertEqual(DESKTOP_VERSION, "v2.16")
 
     def test_task_awake_sets_and_restores_windows_execution_state(self):
         calls = []

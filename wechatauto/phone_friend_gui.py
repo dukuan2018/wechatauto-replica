@@ -51,7 +51,7 @@ from wechatauto.friend_task import (
 
 
 # 桌面端发布版本；每次发布新版本时只递增小版本号。
-DESKTOP_VERSION = "v2.15"
+DESKTOP_VERSION = "v2.16"
 SMALL_SPINBOX_WIDTH = 6
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -307,6 +307,7 @@ class TaskConfig:
     greet_messages: Tuple[str, ...] = ()
     greet_favorites: bool = False
     greet_favorite_count: int = 1
+    account_interval: float = 10.0
 
 
 def parse_interval_range(interval_min: str, interval_max: str) -> Tuple[float, float]:
@@ -1159,6 +1160,7 @@ class PhoneFriendApp:
         self.label_var = tk.StringVar(value="")
         self.interval_min_var = tk.StringVar(value="120")
         self.interval_max_var = tk.StringVar(value="180")
+        self.account_interval_var = tk.StringVar(value="10")
         self.count_var = tk.StringVar(value="有效手机号：0")
         self.add_type_var = tk.StringVar(value="PHONE")
         self.group_var = tk.StringVar()
@@ -1323,7 +1325,7 @@ class PhoneFriendApp:
         self.root.after_idle(self._apply_window_icon)
         self.root.after(500, self._apply_window_icon)
         self.root.after(1500, self._apply_window_icon)
-        self.root.geometry("1240x900")
+        self.root.geometry("1080x800")
         self.root.minsize(1080, 800)
         style = ttk.Style(self.root)
         style.theme_use("clam")
@@ -1428,31 +1430,35 @@ class PhoneFriendApp:
         self.group_type_radio.pack(anchor="w", pady=5)
         timing = ttk.LabelFrame(outer, text="时间参数", padding=6)
         timing.grid(row=2, column=0, sticky="ew", pady=(0, 7))
-        for col in range(4):
-            timing.columnconfigure(col, weight=1, uniform="time")
-        ttk.Label(timing, text="每次申请随机间隔（秒）").grid(row=0, column=0, sticky="w")
+        for col in range(6):
+            timing.columnconfigure(col, weight=1, uniform="timing-column")
+        ttk.Label(timing, text="每轮申请随机间隔（秒）").grid(row=0, column=0, sticky="w")
         interval = ttk.Frame(timing)
-        interval.grid(row=1, column=0, sticky="ew", padx=(0, 12), pady=(3, 0))
+        interval.grid(row=1, column=0, sticky="w", padx=(0, 12), pady=(3, 0))
         interval.columnconfigure((0, 2), weight=1)
         self.interval_min_spin = ttk.Spinbox(interval, from_=0, to=86400, textvariable=self.interval_min_var, width=5)
         self.interval_min_spin.grid(row=0, column=0, sticky="ew")
         ttk.Label(interval, text="—").grid(row=0, column=1, padx=4)
         self.interval_max_spin = ttk.Spinbox(interval, from_=0, to=86400, textvariable=self.interval_max_var, width=5)
         self.interval_max_spin.grid(row=0, column=2, sticky="ew")
+        ttk.Label(timing, text="每个微信号等待间隔（秒）").grid(row=0, column=1, sticky="w")
+        self.account_interval_spin = ttk.Spinbox(
+            timing, from_=0, to=86400, textvariable=self.account_interval_var, width=10)
+        self.account_interval_spin.grid(row=1, column=1, sticky="w", padx=(0, 12), pady=(3, 0))
         self.start_time_check = ttk.Checkbutton(timing, style="Tick.TCheckbutton", text="定时启动", variable=self.start_enabled_var, command=self._update_timing_inputs)
-        self.start_time_check.grid(row=0, column=1, sticky="w")
+        self.start_time_check.grid(row=0, column=2, sticky="w")
         self.start_time_entry = self._create_clock_dropdown(timing, self.start_hour_var, self.start_minute_var)
-        self.start_time_entry.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=(3, 0))
+        self.start_time_entry.grid(row=1, column=2, sticky="w", padx=(0, 12), pady=(3, 0))
         self.pause_time_check = ttk.Checkbutton(timing, style="Tick.TCheckbutton", text="定时暂停", variable=self.pause_enabled_var, command=self._update_timing_inputs)
-        self.pause_time_check.grid(row=0, column=2, sticky="w")
+        self.pause_time_check.grid(row=0, column=3, sticky="w")
         self.pause_time_entry = self._create_clock_dropdown(timing, self.pause_hour_var, self.pause_minute_var)
-        self.pause_time_entry.grid(row=1, column=2, sticky="ew", padx=(0, 12), pady=(3, 0))
+        self.pause_time_entry.grid(row=1, column=3, sticky="w", padx=(0, 12), pady=(3, 0))
         self.recovery_check = ttk.Checkbutton(timing, style="Tick.TCheckbutton", text="频繁恢复（小时）", variable=self.recovery_enabled_var, command=self._update_timing_inputs)
-        self.recovery_check.grid(row=0, column=3, sticky="w")
-        self.recovery_spin = ttk.Spinbox(timing, from_=0.1, to=8760, increment=0.5, textvariable=self.recovery_hours_var, width=8)
-        self.recovery_spin.grid(row=1, column=3, sticky="ew", padx=(0, 12), pady=(3, 0))
+        self.recovery_check.grid(row=0, column=4, sticky="w")
+        self.recovery_spin = ttk.Spinbox(timing, from_=0.1, to=8760, increment=0.5, textvariable=self.recovery_hours_var, width=10)
+        self.recovery_spin.grid(row=1, column=4, sticky="w", padx=(0, 12), pady=(3, 0))
         genders = ttk.Frame(timing)
-        genders.grid(row=0, column=4, rowspan=2, sticky="w", padx=(6, 0))
+        genders.grid(row=0, column=5, rowspan=2, sticky="w")
         ttk.Label(genders, text="性别筛选").grid(row=0, column=0, columnspan=3, sticky="w")
         self.gender_checks = []
         for col, (key, text) in enumerate((("male", "男"), ("female", "女"), ("unknown", "未知"))):
@@ -1464,7 +1470,7 @@ class PhoneFriendApp:
         columns.columnconfigure(0, weight=4)
         columns.columnconfigure(1, weight=6)
         columns.rowconfigure(0, weight=1)
-        target = ttk.LabelFrame(columns, text="添加目标", padding=6)
+        target = ttk.LabelFrame(columns, text="添加手机号", padding=6)
         target.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         target.columnconfigure(0, weight=1)
         target.rowconfigure(0, weight=1)
@@ -1614,7 +1620,7 @@ class PhoneFriendApp:
             button.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 6, 0))
         self._input_widgets = [self.refresh_button, self.message_text, self.label_entry, self.remark_prefix_entry,
             self.keep_nickname_check, self.date_suffix_check, self.phone_suffix_check, self.greet_enabled_check, self.greet_settings_button,
-            self.interval_min_spin, self.interval_max_spin,
+            self.interval_min_spin, self.interval_max_spin, self.account_interval_spin,
             self.start_time_check, self.pause_time_check, self.recovery_check, self.phone_text, self.group_combo,
             self.group_count_spin, self.exclude_members_button, self.exclude_listbox, self.remove_excluded_button,
             self.phone_type_radio, self.group_type_radio, self.save_button] + self.gender_checks
@@ -1625,12 +1631,12 @@ class PhoneFriendApp:
         clock = ttk.Frame(parent)
         clock.columnconfigure(0, weight=1)
         clock.columnconfigure(2, weight=1)
-        hour = ttk.Combobox(clock, textvariable=hour_var, width=2, style="Clock.TCombobox",
+        hour = ttk.Combobox(clock, textvariable=hour_var, width=3, style="Clock.TCombobox",
                             values=tuple("%02d" % value for value in range(24)),
                             state="readonly")
         hour.grid(row=0, column=0, sticky="ew")
         ttk.Label(clock, text="时").grid(row=0, column=1, padx=(2, 5))
-        minute = ttk.Combobox(clock, textvariable=minute_var, width=2, style="Clock.TCombobox",
+        minute = ttk.Combobox(clock, textvariable=minute_var, width=3, style="Clock.TCombobox",
                               values=tuple("%02d" % value for value in range(60)),
                               state="readonly")
         minute.grid(row=0, column=2, sticky="ew")
@@ -1858,6 +1864,7 @@ class PhoneFriendApp:
             "greet_favorites": self.greet_favorites_var.get(),
             "greet_favorite_count": self.greet_favorite_count_var.get(),
             "interval_min": self.interval_min_var.get(), "interval_max": self.interval_max_var.get(),
+            "account_interval": self.account_interval_var.get(),
             "round_minutes": "0", "recovery_enabled": self.recovery_enabled_var.get(),
             "recovery_hours": self.recovery_hours_var.get(), "start_enabled": self.start_enabled_var.get(),
             "start_time": self.start_time_var.get(), "pause_enabled": self.pause_enabled_var.get(),
@@ -1888,6 +1895,7 @@ class PhoneFriendApp:
         return {
             "accounts": tuple(self._selected_accounts()),
             "round_minutes": 0.0,
+            "account_interval": nonnegative_number(self.account_interval_var.get(), "每个微信号等待间隔"),
             "recovery_hours": nonnegative_number(self.recovery_hours_var.get(), "频繁恢复时间", True)
                               if self.recovery_enabled_var.get() else None,
             "start_time": start, "pause_time": pause, "genders": genders,
@@ -1917,6 +1925,7 @@ class PhoneFriendApp:
             self._phone_account_ids = set(self._saved_account_ids)
             for key, var in (("label", self.label_var), ("interval_min", self.interval_min_var),
                              ("interval_max", self.interval_max_var), ("round_minutes", self.round_var),
+                             ("account_interval", self.account_interval_var),
                              ("recovery_hours", self.recovery_hours_var), ("start_time", self.start_time_var),
                              ("pause_time", self.pause_time_var), ("remark_prefix", self.remark_prefix_var),
                              ("group_count", self.group_count_var)):
@@ -2901,14 +2910,14 @@ class PhoneFriendApp:
         self._set_state("running", "运行中")
         self._set_inputs_enabled(False)
         if config.target_type == "GROUP":
-            self._log("开始群聊任务：账号 %s，微信群“%s”，随机间隔 %.0f—%.0f 秒，标签“%s”。" %
+            self._log("开始群聊任务：账号 %s，微信群“%s”，每轮申请随机间隔 %.0f—%.0f 秒，标签“%s”。" %
                       (config.account.nickname or config.account.wxid,
                        config.group_name, config.interval_min, config.interval_max,
                        config.label or "未设置"), "info")
         else:
-            self._log("开始手机号任务：账号 %s，共 %d 个手机号，随机间隔 %.0f—%.0f 秒，标签“%s”。" %
+            self._log("开始手机号任务：账号 %s，共 %d 个手机号，每轮申请随机间隔 %.0f—%.0f 秒，同轮微信号等待间隔 %.1f 秒，标签“%s”。" %
                       (" → ".join(item.nickname or item.wxid for item in (config.accounts or (config.account,))),
-                       len(config.phones), config.interval_min, config.interval_max,
+                       len(config.phones), config.interval_min, config.interval_max, config.account_interval,
                        config.label or "未设置"), "info")
         self.worker = threading.Thread(
             target=self._run_task, args=(config, token), daemon=True,
@@ -3229,8 +3238,12 @@ class PhoneFriendApp:
                 self.events.put(("account_status", account_id, "已登录"))
                 index += 1
                 if index < len(work_items) and not (target_type == "GROUP" and sent >= config.group_count):
-                    seconds = random.uniform(config.interval_min, config.interval_max)
-                    self._queue_log("等待 %.1f 秒后继续下一项。" % seconds, "info")
+                    if schedule.completed_round:
+                        seconds = random.uniform(config.interval_min, config.interval_max)
+                        self._queue_log("本轮申请已完成，随机等待 %.1f 秒后开始下一轮。" % seconds, "info")
+                    else:
+                        seconds = config.account_interval
+                        self._queue_log("同轮微信号等待 %.1f 秒后继续下一个账号。" % seconds, "info")
                     self._wait_interval(seconds)
                     # 等待期间可能切换账号发送招呼，下一项重新显式定位执行账号。
                     current_id = ""

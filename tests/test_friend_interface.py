@@ -149,6 +149,7 @@ class FriendInterfaceTests(unittest.TestCase):
         ttk = __import__("tkinter").ttk
         self.assertEqual(app.interval_min_var.get(), "120")
         self.assertEqual(app.interval_max_var.get(), "180")
+        self.assertEqual(app.account_interval_var.get(), "10")
         for clock in (app.start_time_entry, app.pause_time_entry):
             self.assertIsInstance(clock.hour_entry, ttk.Combobox)
             self.assertIsInstance(clock.minute_entry, ttk.Combobox)
@@ -318,6 +319,22 @@ class FriendInterfaceTests(unittest.TestCase):
         app._poll_events()
         app._set_state.assert_not_called()
 
+    def test_account_interval_validation_persistence_and_disabled_state(self):
+        app = self.app
+        app.account_interval_var.set("7.5")
+        self.assertEqual(app._parameter_values()["account_interval"], "7.5")
+        self.assertEqual(app._validated_options()["account_interval"], 7.5)
+        for value in ("-1", "nan", "inf", "abc"):
+            app.account_interval_var.set(value)
+            with self.assertRaisesRegex(ValueError, "每个微信号等待间隔"):
+                app._validated_options()
+        app.account_interval_var.set("0")
+        self.assertEqual(app._validated_options()["account_interval"], 0)
+        app._set_inputs_enabled(False)
+        self.assertEqual(str(app.account_interval_spin.cget("state")), "disabled")
+        app._set_inputs_enabled(True)
+        self.assertEqual(str(app.account_interval_spin.cget("state")), "normal")
+
     def test_real_geometry_fits_minimum_window(self):
         self.root.deiconify()
         self.root.geometry("1080x800+50+50")
@@ -326,7 +343,9 @@ class FriendInterfaceTests(unittest.TestCase):
                    self.app.save_button, self.app.start_button, self.app.stop_button,
                    self.app.label_entry, self.app.remark_prefix_entry,
                    self.app.date_suffix_check, self.app.phone_suffix_check,
-                   self.app.greet_enabled_check, self.app.greet_settings_button]
+                   self.app.greet_enabled_check, self.app.greet_settings_button,
+                   self.app.interval_min_spin, self.app.interval_max_spin, self.app.account_interval_spin,
+                   self.app.start_time_entry, self.app.pause_time_entry, self.app.recovery_spin]
         left, top = self.root.winfo_rootx(), self.root.winfo_rooty()
         for widget in widgets:
             self.assertLessEqual(widget.winfo_rootx() - left + widget.winfo_width(), 1080)
