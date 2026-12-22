@@ -66,14 +66,22 @@ REQUEST_HINT = "发送添加朋友申请"
 REMARK_EDIT_NAME = "修改备注"
 LABEL_EDIT_NAME = "修改标签"
 LABEL_EDIT_NAMES = (LABEL_EDIT_NAME, "搜索或创建标签")
+SECURITY_RISK_PHRASES = (
+    "当前账号存在安全风险",
+    "账号存在安全风险",
+    "部分功能暂时无法正常使用",
+    "微信团队",
+)
 RISK_CONTROL_PHRASES = (
     "操作频繁",
+    "操作过于频繁",
     "频繁操作",
     "添加好友过于频繁",
     "请稍后再试",
     "已达上限",
     "达到上限",
     "账号存在异常",
+    *SECURITY_RISK_PHRASES,
 )
 
 
@@ -84,6 +92,15 @@ def append_remark(existing: str, suffix: str) -> str:
     if not suffix or suffix in existing:
         return existing
     return (existing + " " + suffix).strip()
+
+
+def find_security_risk_text(names: Sequence[str]) -> Optional[str]:
+    """识别需要长时间停用当前账号的安全风险提示。"""
+    for name in names:
+        text = (name or "").strip()
+        if any(phrase in text for phrase in SECURITY_RISK_PHRASES):
+            return text
+    return None
 
 
 def find_risk_control_text(names: Sequence[str]) -> Optional[str]:
@@ -112,6 +129,17 @@ class GroupAddFriendOps(LabelOps):
         if win is None and self.uia.ensure_window():
             win = self.uia._win
         return win
+
+    def restore_task_window(self) -> bool:
+        """恢复并置前当前绑定账号的窗口，供遮挡失败后重新定位使用。"""
+        try:
+            win = self.main_window()
+            if win is None or not win.NativeWindowHandle:
+                return False
+            return bool(self._raise(win.NativeWindowHandle))
+        except Exception as exc:
+            wxlog.warning("恢复当前微信窗口失败：%s", exc)
+            return False
 
     def _top_windows(self) -> List[Tuple[int, object]]:
         """同进程可见顶层窗 [(hwnd, control)]（资料卡、好友申请框都在这里找）。"""
@@ -334,6 +362,12 @@ class GroupAddFriendOps(LabelOps):
             "friend": friend is not None,
             "names": names[:20],
         }
+        risk = find_risk_control_text(names)
+        if risk:
+            out.update(ok=False, add=False, friend=False, added=False,
+                       risk_control=True, reason="risk-control：" + risk)
+            wxlog.warning("添加朋友页面检测到限制提示：%s", risk)
+            return out
         if add is not None:
             out["reason"] = "ok"
             out["add_btn"] = add
@@ -463,6 +497,9 @@ class GroupAddFriendOps(LabelOps):
                 stable_count = 1 if latest_rect is not None else 0
             self._wait_for_layout(self.add_button_poll_interval)
         if fresh is None or previous is None:
+            risk = self.detect_risk_control((card,))
+            if risk:
+                return _result(False, "risk-control：%s" % risk, risk_control=True)
             return _result(False, "no-add-button：添加按钮在点击前消失")
         if stable_count < self.add_button_stable_samples:
             return _result(False, "unstable-add-button：添加按钮仍在移动，未点击")
@@ -474,6 +511,30 @@ class GroupAddFriendOps(LabelOps):
         if result["ok"]:
             result["activation"] = "stable-coordinate"
         return result
+
+    def detect_security_risk(self, extra: Sequence[object] = ()) -> Optional[str]:
+        """扫描当前微信主窗口和提示窗中的安全风险文案。
+
+        微信团队发来的安全风险消息属于聊天内容，不一定会弹出独立窗口，
+        因此这里仅针对安全风险关键词读取主窗口，避免把普通聊天内容当成风控。
+        """
+        controls = list(extra)
+        try:
+            main = self.main_window()
+        except Exception:
+            main = None
+        if main is not None:
+            controls.append(main)
+        for _hwnd, ctrl in self._top_windows():
+            if all(ctrl is not item for item in controls):
+                controls.append(ctrl)
+        names: List[str] = []
+        for ctrl in controls:
+            try:
+                names.extend(self._names(ctrl, 400))
+            except Exception:
+                continue
+        return find_security_risk_text(names)
 
     def detect_risk_control(self, extra: Sequence[object] = ()) -> Optional[str]:
         """检查申请相关弹窗中的风控提示，不扫描微信主窗口聊天内容。"""
@@ -710,6 +771,8 @@ class GroupAddFriendOps(LabelOps):
         before = [h for h, _ in self._top_windows()]
         # 点「添加到通讯录」
         state = self.card_state(card) if card is not None else {"ok": False}
+        if state.get("risk_control"):
+            return state
         if not state.get("add"):
             return _result(False, state.get("reason", "no-card：资料卡不在了"))
         add = state["add_btn"]

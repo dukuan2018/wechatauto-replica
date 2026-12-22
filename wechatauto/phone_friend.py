@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """通过微信主搜索框按手机号查找用户并发送好友申请。"""
 from __future__ import annotations
 
@@ -76,11 +76,12 @@ class PhoneAddFriendOps(GroupAddFriendOps):
         names = state.get("names", [])
         explicitly_missing = any("无法找到该用户" in name for name in names)
         if (not state.get("ok")
+                and not state.get("risk_control")
                 and state.get("reason", "").startswith("unknown-card")
                 and not explicitly_missing):
             self._wait_for_card_load_retry()
             state = super().card_state(card)
-        if not state.get("ok") and any(
+        if not state.get("ok") and not state.get("risk_control") and any(
                 "无法找到该用户" in name for name in state.get("names", [])):
             state["reason"] = "not-found：无法找到该用户，请检查手机号是否正确"
         return state

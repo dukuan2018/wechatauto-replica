@@ -96,6 +96,15 @@ def format_remark(existing: str, prefix: str = "", date_suffix: bool = False,
     return name
 
 
+def is_security_restriction(reason: str) -> bool:
+    """判断是否为微信安全风险提示，而非短时操作频繁。"""
+    text = str(reason or "")
+    return any(word in text for word in (
+        "当前账号存在安全风险", "账号存在安全风险",
+        "部分功能暂时无法正常使用", "微信团队",
+    ))
+
+
 def is_frequency_limit(reason: str) -> bool:
     text = str(reason or "")
     # 验证码、账号异常、封禁和明确日上限不能按短时频繁处理。

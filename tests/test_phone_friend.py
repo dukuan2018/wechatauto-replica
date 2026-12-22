@@ -1,4 +1,6 @@
-﻿import unittest
+import unittest
+
+from types import SimpleNamespace
 
 from wechatauto.phone_friend import (
     PhoneAddFriendOps,
@@ -6,10 +8,24 @@ from wechatauto.phone_friend import (
     mask_phone,
     normalize_phone,
 )
-from wechatauto.group_friend import append_remark, find_risk_control_text
+from wechatauto.group_friend import append_remark, find_risk_control_text, find_security_risk_text
+from wechatauto.friend_task import is_frequency_limit
+from unittest.mock import Mock
 
 
 class PhoneParsingTests(unittest.TestCase):
+    def test_network_rows_keeps_exact_phone_requirement(self):
+        class Row:
+            def __init__(self, name):
+                self.Name = name
+                self.ClassName = "mmui::XTableCell"
+                self.BoundingRectangle = SimpleNamespace(top=100, left=0)
+        class SearchList:
+            def GetChildren(self):
+                return [Row("18100007882"), Row("网络查找手机/QQ号")]
+        ops = PhoneAddFriendOps(uia=Mock())
+        ops.uia._find_search_list.return_value = SearchList()
+        self.assertEqual(ops._network_rows("18100007883"), [])
     def test_normalizes_mainland_phone(self):
         self.assertEqual(normalize_phone("+86 138-0013-8000"), "13800138000")
         self.assertEqual(normalize_phone("0086 13900139000"), "13900139000")
@@ -40,6 +56,12 @@ class PhoneParsingTests(unittest.TestCase):
             "添加好友操作频繁，请稍后再试",
         )
         self.assertIsNone(find_risk_control_text(["好友申请已发送"]))
+
+    def test_detects_security_risk_prompts(self):
+        prompt = "当前账号存在安全风险，需要先到【微信团队】进行安全验证后才能继续使用当前功能。"
+        message = "当前账号存在安全风险，部分功能暂时无法正常使用，轻触此处完成安全验证后可恢复正常使用。"
+        self.assertEqual(find_security_risk_text([prompt]), prompt)
+        self.assertEqual(find_security_risk_text([message]), message)
 
 
 class FakePhoneOps(PhoneAddFriendOps):
@@ -162,6 +184,68 @@ class PhoneAddFriendTests(unittest.TestCase):
         state = MissingUserOps().card_state(object())
         self.assertFalse(state["ok"])
         self.assertTrue(state["reason"].startswith("not-found"))
+
+    def test_inline_frequency_message_prevents_request_before_window_cleanup(self):
+        ops = FakePhoneOps()
+        ops.card_state = lambda card: PhoneAddFriendOps.card_state(ops, card)
+        ops._find = Mock(return_value=None)
+        ops._find_by_aid = Mock(return_value=None)
+        ops._names = Mock(return_value=["添加朋友", "搜索", "操作过于频繁，请稍后再试"])
+        ops._wait_for_card_load_retry = Mock()
+
+        result = ops.add_phone("13800138000", dry_run=False)
+
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["added"])
+        self.assertTrue(result["risk_control"])
+        self.assertEqual(result["reason"], "risk-control：操作过于频繁，请稍后再试")
+        self.assertTrue(is_frequency_limit(result["reason"]))
+        self.assertEqual(result["step"], "card")
+        self.assertEqual(ops.sent, 0)
+        self.assertEqual(ops.closed, 1)
+        ops._wait_for_card_load_retry.assert_not_called()
+
+    def test_delayed_frequency_message_is_not_reported_as_unknown_card(self):
+        ops = PhoneAddFriendOps.__new__(PhoneAddFriendOps)
+        ops._find = Mock(return_value=None)
+        ops._find_by_aid = Mock(return_value=None)
+        # 限制文字出现在重试之后，且位于日志摘要的前 20 个节点之外。
+        ops._names = Mock(side_effect=[
+            ["添加朋友"], ["添加朋友"] * 25 + ["操作过于频繁，请稍后再试"]])
+        ops._wait_for_card_load_retry = Mock()
+
+        result = ops.card_state(object())
+
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["risk_control"])
+        self.assertIn("操作过于频繁", result["reason"])
+        ops._wait_for_card_load_retry.assert_called_once()
+
+    def test_frequency_message_takes_priority_over_stale_add_button(self):
+        ops = PhoneAddFriendOps.__new__(PhoneAddFriendOps)
+        ops._find = Mock(return_value=object())
+        ops._names = Mock(return_value=["添加到通讯录", "操作过于频繁，请稍后再试"])
+        ops._wait_for_card_load_retry = Mock()
+
+        result = ops.card_state(object())
+
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["add"])
+        self.assertTrue(result["risk_control"])
+        ops._wait_for_card_load_retry.assert_not_called()
+
+    def test_request_recheck_keeps_frequency_flag(self):
+        ops = FakePhoneOps()
+        ops._top_windows = Mock(return_value=[])
+        ops.card_state = Mock(return_value={
+            "ok": False, "add": False, "risk_control": True,
+            "reason": "risk-control：操作过于频繁，请稍后再试"})
+        ops._activate_add_button = Mock()
+
+        result = PhoneAddFriendOps.send_request(ops, card_window=(1, object()))
+
+        self.assertTrue(result["risk_control"])
+        ops._activate_add_button.assert_not_called()
 
     def test_rechecks_card_once_after_loading_delay(self):
         class DelayedCardOps(PhoneAddFriendOps):

@@ -273,6 +273,40 @@ class FriendInterfaceTests(unittest.TestCase):
         self.assertEqual(app.processed_count_var.get(), "已处理：1")
         self.assertEqual(app.processed_phone_text.tag_cget("phone-failed", "foreground"), "#b42318")
 
+    def test_processed_phone_edits_survive_new_results_and_refresh_counts(self):
+        app = self.app
+        processed = app.processed_phone_text
+        self.assertEqual(str(processed.cget("state")), "normal")
+        app._set_phone_status("13800138000", "sent")
+        processed.delete("1.0", "end")
+        processed.insert("1.0", "手工备注\n13900139000")
+        self.root.update()
+        self.assertEqual(app.processed_count_var.get(), "已处理：1")
+        app._set_phone_status("13700137000", "failed")
+        self.assertEqual(processed.get("1.0", "end-1c"), "手工备注\n13900139000\n13700137000\n")
+        self.assertEqual(app.processed_count_var.get(), "已处理：2")
+        self.assertIn("phone-failed", processed.tag_names("3.0"))
+        app._set_phone_status("13800138000", "failed")
+        self.assertNotIn("13800138000", processed.get("1.0", "end-1c"))
+        processed.delete("1.0", "end")
+        self.root.update()
+        self.assertEqual(app.processed_count_var.get(), "已处理：0")
+
+    def test_processed_phones_readonly_during_task_but_accept_result_updates(self):
+        app = self.app
+        processed = app.processed_phone_text
+        app._set_inputs_enabled(False)
+        self.assertEqual(str(processed.cget("state")), "disabled")
+        processed.insert("end", "13900139000")
+        self.assertEqual(processed.get("1.0", "end-1c"), "")
+        app._set_phone_status("13800138000", "sent")
+        self.assertEqual(processed.get("1.0", "end-1c"), "13800138000\n")
+        self.assertEqual(str(processed.cget("state")), "disabled")
+        app._set_inputs_enabled(True)
+        self.assertEqual(str(processed.cget("state")), "normal")
+        processed.delete("1.0", "end")
+        self.assertEqual(processed.get("1.0", "end-1c"), "")
+
     def test_timing_gender_placement_and_phone_columns_are_visible(self):
         app = self.app
         self.root.deiconify()

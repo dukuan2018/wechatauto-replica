@@ -26,7 +26,7 @@ class GreetingPollingTests(unittest.TestCase):
         self.account = LoggedAccount("account-a", "wxid_a", "账号甲", 1, 11)
         self.ops = Mock()
         self.ops.detect_risk_control.return_value = None
-        self.ops.uia.current_chat.return_value = "文件传输助手"
+        self.ops.uia.current_chat.return_value = "张三"
         self.ops.uia.send_text.return_value = True
         self.config = TaskConfig(self.account, "", "", 30, 60, (), greet_enabled=True,
                                  greet_messages=("你好", "", "欢迎"))
@@ -56,15 +56,16 @@ class GreetingPollingTests(unittest.TestCase):
         self.ops.search_phone.assert_not_called()
         self.ops.uia.send_text.assert_not_called()
 
-    def test_sends_nonempty_phrases_to_file_transfer_assistant_once(self):
+    def test_sends_nonempty_phrases_to_confirmed_recipient_once(self):
         self.app._poll_pending_greetings()
         self.app._poll_pending_greetings(final_check=True)
-        self.ops.uia.open_chat.assert_called_once_with("文件传输助手")
+        self.ops.uia.open_chat.assert_called_once_with("张三")
         self.assertEqual([call.args[0] for call in self.ops.uia.send_text.call_args_list], ["你好", "欢迎"])
         self.app.auth_client.report_greeting.assert_not_called()
         self.assertTrue(self.pending.finished)
 
     def test_sends_only_greeting_phrases_then_requested_favorites(self):
+        self.ops.uia.current_chat.return_value = "文件传输助手"
         from dataclasses import replace
         self.pending.expected_remark = "ss张三13800138000_20261213"
         self.ops.uia.send_favorites.return_value = {
@@ -85,6 +86,7 @@ class GreetingPollingTests(unittest.TestCase):
         self.assertTrue(callable(self.ops.uia.send_favorites.call_args.kwargs["checkpoint"]))
 
     def test_favorite_failure_is_logged_without_raising(self):
+        self.ops.uia.current_chat.return_value = "文件传输助手"
         from dataclasses import replace
         self.ops.uia.send_favorites.return_value = {
             "requested": 2, "sent": 1,
@@ -159,6 +161,45 @@ class GreetingPollingTests(unittest.TestCase):
         self.assertLess(calls[0], 1)
         self.assertGreaterEqual(calls[1], 5)
         self.assertLess(calls[2], 12)
+
+    def test_favorites_only_configuration_is_enabled_and_sent(self):
+        from dataclasses import replace
+        self.config = replace(self.config, greet_messages=("", "  ", ""),
+                              greet_favorites=True, greet_favorite_count=2)
+        self.app._greeting_runtime = (
+            self.config, "device:device-1", {"account-a": (self.account, self.ops)}, [self.pending])
+        self.ops.uia.current_chat.return_value = "张三"
+        self.ops.uia.send_favorites.return_value = {"requested": 2, "sent": 2, "failed": []}
+
+        self.assertTrue(self.app._greeting_configured(self.config))
+        self.app._poll_pending_greetings()
+
+        self.app._greeting_reader.check_many.assert_called_once()
+        self.ops.uia.send_text.assert_not_called()
+        self.ops.uia.send_favorites.assert_called_once()
+        self.assertEqual(self.ops.uia.send_favorites.call_args.args[0], 2)
+        self.assertTrue(self.pending.finished)
+
+    def test_empty_configuration_does_not_scan(self):
+        from dataclasses import replace
+        config, token, contexts, pending = self.app._greeting_runtime
+        config = replace(config, greet_messages=("", " ", ""), greet_favorites=False)
+        self.app._greeting_runtime = (config, token, contexts, pending)
+
+        self.assertFalse(self.app._greeting_configured(config))
+        self.app._poll_pending_greetings()
+
+        self.app._greeting_reader.check_many.assert_not_called()
+        self.open_mock.assert_not_called()
+
+    def test_greeting_uses_visible_sessions_even_with_legacy_reader_present(self):
+        self.app._message_greeting_reader = Mock()
+        self.ops.uia.current_chat.return_value = "张三"
+
+        self.app._poll_pending_greetings()
+
+        self.app._greeting_reader.check_many.assert_called_once()
+        self.app._message_greeting_reader.check_many_databases.assert_not_called()
 
     def test_disabled_greeting_does_not_inspect_contacts(self):
         from dataclasses import replace

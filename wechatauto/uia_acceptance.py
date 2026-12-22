@@ -150,6 +150,8 @@ class UiaAcceptanceReader:
                     if len(matches) != 1:
                         if len(matches) > 1:
                             results[id(item)]["reason"] = "可见会话备注重名，暂不自动打招呼"
+                        else:
+                            results[id(item)]["reason"] = "已扫描 %d 条可见会话，未找到本次申请的完整备注" % len(rows)
                         continue
                     row = matches[0]
                     baseline_unread = max((fp[3] for fp in item.ui_baseline

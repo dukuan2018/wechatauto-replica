@@ -42,16 +42,16 @@ from wechatauto.logger import wxlog
 from wechatauto.group_request_history import GroupRequestHistory
 from wechatauto.friend_greeting import PendingGreeting, open_accepted_friend
 from wechatauto.uia_acceptance import UiaAcceptanceReader
-from wechatauto.plaintext_acceptance import PlaintextAcceptanceReader
 from wechatauto.friend_task import (
     AccountSchedule, DEFAULT_PARAMETERS, card_gender, clock_value,
-    format_remark, is_frequency_limit, load_parameters, next_clock,
+    format_remark, is_frequency_limit, is_security_restriction, load_parameters, next_clock,
     nonnegative_number, parameters_path, save_parameters,
 )
 
 
 # 桌面端发布版本；每次发布新版本时只递增小版本号。
-DESKTOP_VERSION = "v2.16"
+DESKTOP_VERSION = "v2.23"
+SECURITY_ACCOUNT_COOLDOWN_HOURS = 10 * 24
 SMALL_SPINBOX_WIDTH = 6
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -1497,7 +1497,7 @@ class PhoneFriendApp:
                                  font=("Consolas", 10), padx=6, pady=8, highlightthickness=0, undo=True)
         self.phone_text.grid(row=0, column=0, sticky="nsew")
         self.processed_phone_text = tk.Text(processed, width=15, height=10, wrap="none", relief="solid", borderwidth=1,
-                                           font=("Consolas", 10), padx=6, pady=8, highlightthickness=0, state="disabled")
+                                           font=("Consolas", 10), padx=6, pady=8, highlightthickness=0, undo=True)
         self.processed_phone_text.grid(row=0, column=0, sticky="nsew")
         for frame, widget in ((pending, self.phone_text), (processed, self.processed_phone_text)):
             scroll = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
@@ -1510,6 +1510,7 @@ class PhoneFriendApp:
         self.phone_status = {}
         self.phone_completed = {}
         self.phone_text.bind("<KeyRelease>", self._update_phone_count)
+        self.processed_phone_text.bind("<<Modified>>", self._on_processed_phone_edit)
 
         self.group_panel = ttk.Frame(target)
         self.group_panel.columnconfigure(0, weight=1)
@@ -1621,7 +1622,7 @@ class PhoneFriendApp:
         self._input_widgets = [self.refresh_button, self.message_text, self.label_entry, self.remark_prefix_entry,
             self.keep_nickname_check, self.date_suffix_check, self.phone_suffix_check, self.greet_enabled_check, self.greet_settings_button,
             self.interval_min_spin, self.interval_max_spin, self.account_interval_spin,
-            self.start_time_check, self.pause_time_check, self.recovery_check, self.phone_text, self.group_combo,
+            self.start_time_check, self.pause_time_check, self.recovery_check, self.phone_text, self.processed_phone_text, self.group_combo,
             self.group_count_spin, self.exclude_members_button, self.exclude_listbox, self.remove_excluded_button,
             self.phone_type_radio, self.group_type_radio, self.save_button] + self.gender_checks
         self._update_timing_inputs()
@@ -2807,6 +2808,7 @@ class PhoneFriendApp:
 
     def _set_phone_status(self, phone: str, status: str) -> None:
         # 以手机号为单位移动，重复的结果事件只更新状态，不重复追加。
+        new_result = phone not in self.phone_completed
         self.phone_status[phone] = status
         self.phone_completed[phone] = status
         lines = self.phone_text.get("1.0", "end-1c").splitlines()
@@ -2825,21 +2827,36 @@ class PhoneFriendApp:
         self.phone_text.delete("1.0", "end")
         self.phone_text.insert("1.0", "\n".join(retained))
         self.phone_text.configure(state=old_state)
+        processed = self.processed_phone_text
+        text = processed.get("1.0", "end-1c")
+        if new_result and phone not in collect_phones([text]):
+            separator = "\n" if text and not text.endswith("\n") else ""
+            old_state = str(processed.cget("state"))
+            processed.configure(state="normal")
+            try:
+                processed.insert("end", separator + phone + "\n")
+            finally:
+                processed.configure(state=old_state)
         self._render_phone_statuses()
         self._update_phone_count()
+
+    def _on_processed_phone_edit(self, _event=None) -> None:
+        if self.processed_phone_text.edit_modified():
+            self.processed_phone_text.edit_modified(False)
+            self._render_phone_statuses()
 
     def _render_phone_statuses(self) -> None:
         tags = {"already-friend": "phone-already-friend", "sent": "phone-sent",
                 "not-found": "phone-not-found", "failed": "phone-failed", "skipped": "phone-already-friend"}
-        self.processed_phone_text.configure(state="normal")
-        self.processed_phone_text.delete("1.0", "end")
-        for line_number, (phone, status) in enumerate(self.phone_completed.items(), start=1):
-            self.processed_phone_text.insert("end", phone + "\n")
-            tag = tags.get(status)
-            if tag:
-                self.processed_phone_text.tag_add(tag, "%d.0" % line_number, "%d.end" % line_number)
-        self.processed_phone_text.configure(state="disabled")
-        self.processed_count_var.set("已处理：%d" % len(self.phone_completed))
+        processed = self.processed_phone_text
+        for tag in set(tags.values()):
+            processed.tag_remove(tag, "1.0", "end")
+        for line_number, line in enumerate(processed.get("1.0", "end-1c").splitlines(), start=1):
+            for phone in collect_phones([line]):
+                tag = tags.get(self.phone_completed.get(phone))
+                if tag:
+                    processed.tag_add(tag, "%d.0" % line_number, "%d.end" % line_number)
+        self.processed_count_var.set("已处理：%d" % len(collect_phones([processed.get("1.0", "end-1c")])))
 
     def _selected_account(self) -> Optional[LoggedAccount]:
         selected = self._selected_accounts()
@@ -2899,6 +2916,17 @@ class PhoneFriendApp:
             for phone in config.phones:
                 self.phone_status.pop(phone, None)
                 self.phone_completed.pop(phone, None)
+            # 重新处理的号码移出已处理栏，其余手工编辑内容保持原样。
+            targets = set(config.phones)
+            processed = self.processed_phone_text
+            lines = processed.get("1.0", "end-1c").splitlines()
+            for line_number, line in reversed(list(enumerate(lines, start=1))):
+                numbers = collect_phones([line])
+                if targets.intersection(numbers):
+                    retained = [phone for phone in numbers if phone not in targets]
+                    processed.delete("%d.0" % line_number, "%d.0" % (line_number + 1))
+                    if retained:
+                        processed.insert("%d.0" % line_number, "\n".join(retained) + "\n")
             self._render_phone_statuses()
         self.controller.activate()
         self._input_resume_pending = False
@@ -3002,6 +3030,10 @@ class PhoneFriendApp:
                                   target_type: str, target_id: str, target_name: str) -> dict:
         for _attempt in range(3):
             self.controller.checkpoint()
+            detector = getattr(type(ops), "detect_security_risk", None)
+            security = detector(ops) if detector is not None else None
+            if security:
+                return {"added": False, "risk_control": True, "reason": "risk-control：" + security}
             risk = ops.detect_risk_control()
             if risk:
                 return {"added": False, "risk_control": True, "reason": "risk-control：" + risk}
@@ -3022,19 +3054,34 @@ class PhoneFriendApp:
                 result = ops.add(config.group_name, target_name, message=config.message or None,
                                  dry_run=False, label=config.label or None)
             reason = str(result.get("reason", "未知原因"))
-            if not reason.startswith("occluded"):
-                return result
+            # 添加操作返回后再复核一次。微信可能在点击申请后才异步弹出
+            # 安全风险/频繁提示，不能让前一条 added=True 直接进入计数和上报。
+            detector = getattr(type(ops), "detect_security_risk", None)
+            security = detector(ops) if detector is not None else None
+            if security:
+                return {"added": False, "risk_control": True,
+                        "reason": "risk-control：" + security}
             risk = ops.detect_risk_control()
             if risk:
-                return {"added": False, "risk_control": True, "reason": "risk-control：" + risk}
+                return {"added": False, "risk_control": True,
+                        "reason": "risk-control：" + risk}
+            if not reason.startswith("occluded"):
+                return result
             if ops.dismiss_blocking_popups():
                 self._queue_log("已关闭遮挡弹窗，重新定位当前目标。", "info")
                 continue
+            if _attempt < 2:
+                self.controller.checkpoint()
+                if ops.restore_task_window():
+                    self._queue_log(
+                        "检测到窗口遮挡，已恢复并置前当前微信，重新定位当前目标（%d/2）。"
+                        % (_attempt + 1), "info")
+                    continue
             self._input_resume_pending = False
             self.controller.pause()
             self.monitor.disarm()
             self.events.put(("task_state", "paused"))
-            self._queue_log("微信被无法自动识别的窗口遮挡，已暂停；请移开遮挡窗口后点击继续。", "warning")
+            self._queue_log("微信自动置前后仍被遮挡，或无法取得前台，已暂停；请移开遮挡窗口后点击继续。", "warning")
             self.controller.checkpoint()
         return {"added": False, "reason": "occluded：多次定位仍被遮挡，当前项未发送"}
 
@@ -3049,12 +3096,13 @@ class PhoneFriendApp:
         selected_by_id = {account.account: account for account in selected_accounts}
         schedule = AccountSchedule(tuple(selected_by_id))
         schedule.paused_until.update(getattr(self, "_account_cooldowns", {}))
+        security_paused_accounts = set()
         current_id = ""
         group_history = None
         greeting_queue = []
+        greeting_configured = self._greeting_configured(config)
         self._greeting_runtime = (config, token, contexts, greeting_queue)
-        self._greeting_reader = UiaAcceptanceReader() if config.greet_enabled else None
-        self._message_greeting_reader = PlaintextAcceptanceReader() if config.greet_enabled else None
+        self._greeting_reader = UiaAcceptanceReader() if greeting_configured else None
         self.controller.on_checkpoint = lambda: self._check_task_clock(config)
         try:
             if config.start_time:
@@ -3105,8 +3153,9 @@ class PhoneFriendApp:
                 account_id = schedule.take(time.monotonic())
                 if account_id is None:
                     seconds = schedule.wait_seconds(time.monotonic())
-                    if seconds == float("inf"):
-                        finish_kind, finish_text = "accounts-paused", "所有已选账号均已暂停；未开启自动恢复，任务结束。"
+                    if seconds == float("inf") or (security_paused_accounts and
+                            set(schedule.paused_until).issubset(security_paused_accounts)):
+                        finish_kind, finish_text = "accounts-paused", "所有可用账号均已暂停；当前任务结束，下次新任务可重新开始。"
                         break
                     self._queue_log("所有可用账号暂停中，约 %.1f 分钟后重新检查；可随时停止。" % (seconds / 60), "warning")
                     self._wait_interval(min(seconds, 60))
@@ -3145,16 +3194,15 @@ class PhoneFriendApp:
                 self._queue_log("[%d/%d] %s 正在处理 %s" %
                                 (index + 1, len(work_items), active_account.nickname or active_account.wxid, masked), "info")
                 ui_baseline = None
-                if config.greet_enabled and any(text.strip() for text in config.greet_messages):
-                    # 消息库检测不依赖会话列表基线；只有没有可用 WeChatDB 时，
-                    # 才保留旧的 UIA 兜底路径。
-                    if not isinstance(getattr(ops, "_db", None), WeChatDB):
-                        snapshot = self._greeting_reader.snapshot(ops, self.controller.checkpoint)
-                        if snapshot["ok"]:
-                            ui_baseline = snapshot["rows"]
-                        else:
-                            self._queue_log("%s：未取得申请前会话列表，本次申请不自动打招呼：%s。" %
-                                            (masked, snapshot.get("reason", "未知原因")), "warning")
+                if greeting_configured:
+                    snapshot = self._greeting_reader.snapshot(ops, self.controller.checkpoint)
+                    if snapshot["ok"]:
+                        ui_baseline = snapshot["rows"]
+                        self._queue_log("%s：已记录申请前可见会话基线 %d 条。" %
+                                        (masked, len(ui_baseline)), "info")
+                    else:
+                        self._queue_log("%s：未取得申请前会话列表，本次申请不自动打招呼：%s。" %
+                                        (masked, snapshot.get("reason", "未知原因")), "warning")
                 request_started_at = time.time()
                 result = self._perform_friend_operation(ops, config, target_type, target_id, target_name)
                 reason = str(result.get("reason", "未知原因"))
@@ -3175,8 +3223,19 @@ class PhoneFriendApp:
                     finish_kind, finish_text = "error", "发送结果无法确认，为避免重复申请已终止任务：" + reason
                     break
                 risk = bool(result.get("risk_control"))
-                frequency = risk and is_frequency_limit(reason)
-                if frequency:
+                security = risk and is_security_restriction(reason)
+                frequency = risk and not security and is_frequency_limit(reason)
+                if security:
+                    dismissed = ops.dismiss_blocking_popups(frequency_only=True)
+                    ops.close_transients()
+                    ops._clear_search()
+                    schedule.suspend(account_id, time.monotonic(), SECURITY_ACCOUNT_COOLDOWN_HOURS)
+                    security_paused_accounts.add(account_id)
+                    until = (datetime.now() + timedelta(hours=SECURITY_ACCOUNT_COOLDOWN_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+                    self.events.put(("account_status", account_id, "暂停至 " + until))
+                    self._queue_log("账号 %s 检测到安全风险，已关闭提示 %d 个并暂停 10 天（至 %s）；当前任务跳过该账号，下次新任务不受影响。" %
+                                    (active_account.nickname or active_account.wxid, dismissed, until), "error")
+                elif frequency:
                     dismissed = ops.dismiss_blocking_popups(frequency_only=True)
                     ops.close_transients()
                     ops._clear_search()
@@ -3192,9 +3251,7 @@ class PhoneFriendApp:
                     sent += 1
                     if phone:
                         self.events.put(("phone_status", phone, "sent"))
-                    greeting_messages = tuple(
-                        message.strip() for message in config.greet_messages if message.strip())
-                    if config.greet_enabled and greeting_messages:
+                    if greeting_configured:
                         greeting_queue.append(PendingGreeting(
                             account_id=account_id, target_type=target_type,
                             target_id=target_id, target_name=mask_phone(target_id) if phone else target_name,
@@ -3211,7 +3268,7 @@ class PhoneFriendApp:
                 if response.get("remainingPoints") is not None:
                     self.events.put(("quota_balance", token, int(response["remainingPoints"]), response.get("vipExpireTime"), 0))
                 if risk:
-                    if frequency:
+                    if security or frequency:
                         continue
                     finish_kind, finish_text = "risk", "检测到账号限制或安全验证，任务已停止：" + reason
                     break
@@ -3247,7 +3304,7 @@ class PhoneFriendApp:
                     self._wait_interval(seconds)
                     # 等待期间可能切换账号发送招呼，下一项重新显式定位执行账号。
                     current_id = ""
-            if finish_kind == "completed" and config.greet_enabled:
+            if finish_kind == "completed" and greeting_configured:
                 if any(not item.finished for item in greeting_queue):
                     # 最后一条申请同样保留等待窗口，单号码任务不能发出后立即结束。
                     seconds = max(3.0, random.uniform(config.interval_min, config.interval_max))
@@ -3287,6 +3344,13 @@ class PhoneFriendApp:
                 _set_task_awake(False)
             self.events.put(("done", finish_kind, finish_text, sent, failed, skipped))
 
+    @staticmethod
+    def _greeting_configured(config) -> bool:
+        """启用打招呼后，话术或收藏配置任意一项即可检测。"""
+        return bool(config.greet_enabled and (
+            any(text.strip() for text in config.greet_messages)
+            or getattr(config, "greet_favorites", False)))
+
     def _poll_pending_greetings(self, final_check: bool = False) -> None:
         """按账号扫描可见会话，仅对候选通过提示打开聊天核对。"""
         runtime = getattr(self, "_greeting_runtime", None)
@@ -3294,7 +3358,7 @@ class PhoneFriendApp:
             return
         config, token, contexts, pending_items = runtime
         messages = tuple(message.strip() for message in config.greet_messages if message.strip())
-        if not config.greet_enabled or not messages:
+        if not self._greeting_configured(config):
             return
         now = time.monotonic()
         due = sorted((item for item in pending_items if not item.finished
@@ -3302,31 +3366,13 @@ class PhoneFriendApp:
         if not due:
             return
         self.controller.checkpoint()
-        message_reader = getattr(self, "_message_greeting_reader", None)
-        dbs = {}
-        for account_id, context in contexts.items():
-            if context is None:
-                continue
-            candidate = getattr(context[1], "_db", None)
-            if isinstance(candidate, WeChatDB):
-                dbs[account_id] = candidate
         reader = self._greeting_reader
         if not _interactive_desktop_available():
             raise RuntimeError("好友通过检测时发现 Windows 已锁屏，任务已停止")
-        if message_reader is not None and dbs:
-            confirmations = message_reader.check_many_databases(due, dbs)
-            # 某些账号尚未绑定消息库时继续使用 UIA 兜底，避免阻塞其他已绑定账号。
-            missing = [item for item in due if item.account_id not in dbs]
-            if missing and reader is not None:
-                confirmations.update(reader.check_many(
-                    missing, contexts, self.controller.checkpoint,
-                    usable=lambda account: account.account not in self._account_cooldowns
-                    and _is_live_account_window(account)))
-        else:
-            confirmations = reader.check_many(
-                due, contexts, self.controller.checkpoint,
-                usable=lambda account: account.account not in self._account_cooldowns
-                and _is_live_account_window(account))
+        confirmations = reader.check_many(
+            due, contexts, self.controller.checkpoint,
+            usable=lambda account: account.account not in self._account_cooldowns
+            and _is_live_account_window(account))
         for pending in due:
             confirmation = confirmations[id(pending)]
             if not confirmation.get("accepted"):
@@ -3344,21 +3390,6 @@ class PhoneFriendApp:
                 pending.next_check = time.monotonic() + 10.0
                 continue
             account, ops = context
-            if confirmation.get("source") == "message_database":
-                pending.finished = True
-                pending.matched_wxid = confirmation.get("username", "")
-                full_remark = (pending.expected_remark or confirmation.get(
-                    "chat_name", pending.target_name) or "").strip()
-                self._queue_log("%s：好友通过，备注全称：%s。" %
-                                (pending.target_name, full_remark or "（空）"), "info")
-                notice_sent = self._send_acceptance_notice(
-                    account, pending, ops, messages, config,
-                    full_remark,
-                    confirmation.get("chat_name", pending.target_name))
-                self.events.put(("greeting_ready", pending.account_id,
-                                 pending.matched_wxid,
-                                 confirmation.get("chat_name", pending.target_name), notice_sent))
-                continue
             if not _is_live_account_window(account):
                 pending.next_check = time.monotonic() + 10.0
                 continue
@@ -3389,7 +3420,7 @@ class PhoneFriendApp:
                 self.events.put(("greeting_ready", pending.account_id,
                                  pending.matched_wxid, chat_name, notice_sent))
                 if notice_sent:
-                    self._queue_log("%s：已通过确认，打招呼内容已发送到文件传输助手。" %
+                    self._queue_log("%s：已通过确认，已向该会话发送配置的打招呼内容。" %
                                     chat_name, "success")
             except (TaskStopped, WechatAuthError):
                 raise

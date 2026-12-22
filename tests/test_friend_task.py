@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from wechatauto.friend_task import (
     AccountSchedule, DEFAULT_PARAMETERS, card_gender, clock_value, format_remark,
-    is_frequency_limit, load_parameters, next_clock, nonnegative_number, save_parameters,
+    is_frequency_limit, is_security_restriction, load_parameters, next_clock, nonnegative_number, save_parameters,
 )
 from wechatauto.phone_friend_gui import (
     LoggedAccount, PhoneFriendApp, TaskConfig, TaskController, TaskStopped, WechatAuthError,
@@ -63,6 +63,11 @@ class FriendTaskTests(unittest.TestCase):
         self.assertFalse(is_frequency_limit("risk-control：安全验证，操作频繁"))
         self.assertFalse(is_frequency_limit("添加好友操作频繁，今日达到上限"))
         self.assertFalse(is_frequency_limit("no-result：搜索没有结果"))
+
+    def test_security_restriction_is_separate_from_frequency(self):
+        self.assertTrue(is_security_restriction("risk-control：当前账号存在安全风险，需要先到微信团队验证"))
+        self.assertTrue(is_security_restriction("risk-control：当前账号存在安全风险，部分功能暂时无法正常使用"))
+        self.assertFalse(is_security_restriction("risk-control：添加好友操作频繁，请稍后再试"))
 
     def test_remark_never_appends_the_target_phone(self):
         today = datetime(2026, 12, 13)
@@ -154,6 +159,94 @@ class WorkerTests(unittest.TestCase):
         app._wait_interval = Mock()
         return app
 
+    def test_occlusion_restores_bound_window_before_retrying_same_target(self):
+        for target_type in ("PHONE", "GROUP"):
+            with self.subTest(target_type=target_type):
+                app = self.make_app()
+                account = LoggedAccount("a", "wxid_a", "甲", 1, 11)
+                config = TaskConfig(account, "你好", "", 0, 0, ("13800138000",),
+                                    group_name="测试群")
+                ops = Mock()
+                ops.detect_risk_control.return_value = None
+                ops.dismiss_blocking_popups.return_value = 0
+                ops.restore_task_window.return_value = True
+                action = ops.add_phone if target_type == "PHONE" else ops.add
+                action.side_effect = [
+                    {"added": False, "reason": "occluded：落点被遮挡"},
+                    {"added": True, "reason": "ok"},
+                ]
+                with patch.object(app.controller, "pause") as paused:
+                    result = app._perform_friend_operation(
+                        ops, config, target_type, "13800138000", "张三")
+                self.assertTrue(result["added"])
+                self.assertEqual(action.call_count, 2)
+                self.assertEqual(action.call_args_list[0], action.call_args_list[1])
+                ops.restore_task_window.assert_called_once_with()
+                paused.assert_not_called()
+                self.assertTrue(any(e[0] == "log" and "已恢复并置前当前微信" in e[2]
+                                    for e in app.events.queue))
+
+    def test_persistent_occlusion_pauses_after_two_automatic_retries(self):
+        app = self.make_app()
+        account = LoggedAccount("a", "wxid_a", "甲", 1, 11)
+        config = TaskConfig(account, "", "", 0, 0, ("13800138000",))
+        ops = Mock()
+        ops.detect_risk_control.return_value = None
+        ops.dismiss_blocking_popups.return_value = 0
+        ops.restore_task_window.return_value = True
+        ops.add_phone.return_value = {"added": False, "reason": "occluded：被置顶窗遮挡"}
+        with patch.object(app.controller, "pause", side_effect=app.controller.stop) as paused:
+            with self.assertRaises(TaskStopped):
+                app._perform_friend_operation(ops, config, "PHONE", "13800138000", "张三")
+        self.assertEqual(ops.add_phone.call_count, 3)
+        self.assertEqual(ops.restore_task_window.call_count, 2)
+        paused.assert_called_once_with()
+        app.monitor.disarm.assert_called_once_with()
+
+    def test_failed_foreground_recovery_pauses_without_retrying(self):
+        app = self.make_app()
+        account = LoggedAccount("a", "wxid_a", "甲", 1, 11)
+        config = TaskConfig(account, "", "", 0, 0, ("13800138000",))
+        ops = Mock()
+        ops.detect_risk_control.return_value = None
+        ops.dismiss_blocking_popups.return_value = 0
+        ops.restore_task_window.return_value = False
+        ops.add_phone.return_value = {"added": False, "reason": "occluded：被遮挡"}
+        with patch.object(app.controller, "pause", side_effect=app.controller.stop):
+            with self.assertRaises(TaskStopped):
+                app._perform_friend_operation(ops, config, "PHONE", "13800138000", "张三")
+        ops.add_phone.assert_called_once()
+        ops.restore_task_window.assert_called_once_with()
+
+    def test_risk_warning_is_not_treated_as_foreground_failure(self):
+        app = self.make_app()
+        account = LoggedAccount("a", "wxid_a", "甲", 1, 11)
+        config = TaskConfig(account, "", "", 0, 0, ("13800138000",))
+        ops = Mock()
+        ops.detect_risk_control.side_effect = [None, "操作过于频繁，请稍后再试"]
+        ops.dismiss_blocking_popups.return_value = 0
+        ops.add_phone.return_value = {"added": False, "reason": "occluded：被遮挡"}
+        result = app._perform_friend_operation(ops, config, "PHONE", "13800138000", "张三")
+        self.assertTrue(result["risk_control"])
+        ops.restore_task_window.assert_not_called()
+
+    def test_restore_task_window_only_raises_bound_account_window(self):
+        ops = GroupAddFriendOps(uia=Mock(_win=SimpleNamespace(NativeWindowHandle=123)))
+        ops._raise = Mock(return_value=True)
+        self.assertTrue(ops.restore_task_window())
+        ops._raise.assert_called_once_with(123)
+
+    def test_restore_task_window_reports_missing_or_stale_window(self):
+        for win in (None, SimpleNamespace(NativeWindowHandle=0)):
+            with self.subTest(win=win):
+                ops = GroupAddFriendOps(uia=Mock())
+                ops.main_window = Mock(return_value=win)
+                ops._raise = Mock()
+                self.assertFalse(ops.restore_task_window())
+                ops._raise.assert_not_called()
+        ops.main_window.side_effect = RuntimeError("窗口已关闭")
+        self.assertFalse(ops.restore_task_window())
+
     def test_frequency_retries_same_target_on_next_account_and_reports_actual_sender(self):
         app = self.make_app()
         a = LoggedAccount("a", "wxid_a", "账号甲", 1, 11)
@@ -185,8 +278,11 @@ class WorkerTests(unittest.TestCase):
 
     def test_single_phone_greeting_waits_before_final_check(self):
         account = LoggedAccount("a", "wxid_a", "甲", 1, 11)
-        for enabled, added in ((True, True), (True, False), (False, True)):
-            with self.subTest(enabled=enabled, added=added):
+        for enabled, added, messages, favorites in (
+                (True, True, ("你好",), False), (True, False, ("你好",), False),
+                (False, True, ("你好",), False), (True, True, (), True),
+                (True, True, ("", " "), False)):
+            with self.subTest(enabled=enabled, added=added, messages=messages, favorites=favorites):
                 app = self.make_app()
                 ops = Mock()
                 ops.detect_risk_control.return_value = None
@@ -198,15 +294,23 @@ class WorkerTests(unittest.TestCase):
                 app._wait_interval.side_effect = lambda seconds: order.append(("wait", seconds))
                 app._poll_pending_greetings.side_effect = lambda **kwargs: order.append(("check", kwargs))
                 config = TaskConfig(account, "", "", 30, 60, ("13800138000",),
-                                    phone_suffix=True, greet_enabled=enabled, greet_messages=("你好",))
+                                    phone_suffix=True, greet_enabled=enabled, greet_messages=messages,
+                                    greet_favorites=favorites)
                 with patch("wechatauto.phone_friend_gui._is_live_account_window", return_value=True), \
                      patch("wechatauto.phone_friend_gui._interactive_desktop_available", return_value=True), \
                      patch("wechatauto.phone_friend_gui._set_task_awake", return_value=True), \
                      patch("wechatauto.phone_friend_gui.random.uniform", return_value=45), \
-                     patch("wechatauto.phone_friend_gui.UiaAcceptanceReader.snapshot", return_value={"ok": True, "rows": frozenset()}):
+                     patch("wechatauto.phone_friend_gui.UiaAcceptanceReader.snapshot", return_value={"ok": True, "rows": frozenset()}) as snapshot:
                     app._run_task(config, "device:device-1")
-                if enabled and added:
+                configured = enabled and (any(text.strip() for text in messages) or favorites)
+                if configured:
+                    snapshot.assert_called_once()
+                else:
+                    snapshot.assert_not_called()
+                if configured and added:
                     self.assertEqual(order, [("wait", 45), ("check", {"final_check": True})])
+                    self.assertTrue(any(event[0] == "log" and "已加入界面通过检测队列" in event[2]
+                                        for event in app.events.queue))
                 else:
                     app._wait_interval.assert_not_called()
                 done = next(event for event in app.events.queue if event[0] == "done")
@@ -226,6 +330,25 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(app._bind_task_account.call_count, 1)
         self.assertEqual(next(event for event in app.events.queue if event[0] == "done")[1], "risk")
         ops.add_phone.assert_not_called()
+
+    def test_security_prompt_after_add_overrides_success_result(self):
+        app = self.make_app()
+        account = LoggedAccount("a", "wxid_a", "甲", 1, 11)
+        ops = Mock()
+        ops.detect_risk_control.side_effect = [
+            None,
+            "当前账号存在安全风险，部分功能暂时无法正常使用，轻触此处完成安全验证后可恢复正常使用。",
+        ]
+        ops.dismiss_blocking_popups.return_value = 0
+        ops.add_phone.return_value = {"added": True, "reason": "ok"}
+        app._bind_task_account = Mock(return_value=(account, ops))
+        with patch("wechatauto.phone_friend_gui._interactive_desktop_available", return_value=True), \
+             patch("wechatauto.phone_friend_gui._set_task_awake", return_value=True):
+            app._run_task(TaskConfig(account, "", "", 0, 0, ("13800138000",)), "token")
+        records = [call.args[1] for call in app.auth_client.report_phone_result.call_args_list]
+        self.assertEqual(records[0]["sendStatus"], 0)
+        self.assertEqual(next(event for event in app.events.queue if event[0] == "done")[1], "accounts-paused")
+        self.assertEqual(app._account_cooldowns, {})
 
     def test_unconfirmed_send_is_not_retried_or_reported_as_success(self):
         app = self.make_app()
